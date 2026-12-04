@@ -168,6 +168,120 @@ JSON.stringify({path: deleteSourcePath(account, '%s')});
 	return nil
 }
 
+type deleteIndexMailbox struct {
+	Path      string `json:"path"`
+	AccountID string `json:"accountId"`
+}
+
+// deleteIndexScope maps Mail's pinned physical path to an index path. The
+// owning account ID distinguishes the account container from a same-named
+// physical folder.
+func (c *Client) deleteIndexScope(accountName, mailbox string) (deleteIndexMailbox, error) {
+	if !strings.HasPrefix(norm.NFC.String(mailbox), norm.NFC.String(accountName)+"/") {
+		return deleteIndexMailbox{Path: mailbox}, nil
+	}
+	var result deleteIndexMailbox
+	if c.nativeEnabled() {
+		err := c.withNativeAutomation(defaultAutomationTimeout, func(n *nativeMail) error {
+			account, err := n.account(accountName)
+			if err != nil {
+				return err
+			}
+			accountID, err := n.stringProperty("ID  ", account)
+			if err != nil {
+				return err
+			}
+			result.AccountID = accountID
+			result.Path, err = n.pinnedIndexPath(account, accountID, mailbox)
+			return err
+		})
+		if err != nil {
+			return deleteIndexMailbox{}, err
+		}
+	} else {
+		script := jxaTrashMailboxHelper() + fmt.Sprintf(`
+const mail = Application('Mail');
+const account = uniqueTrashAccount(mail, '%s');
+JSON.stringify(deleteIndexMailboxScope(account, '%s'));
+`, escapeJSString(accountName), escapeJSString(mailbox))
+		if err := c.runJXAJSON(script, defaultAutomationTimeout, "resolve Trash verification index path", &result); err != nil {
+			return deleteIndexMailbox{}, err
+		}
+	}
+	if result.AccountID == "" || result.Path == "" {
+		return deleteIndexMailbox{}, fmt.Errorf("Mail returned an incomplete verification mailbox path")
+	}
+	return result, nil
+}
+
+func (n *nativeMail) pinnedIndexPath(account appleevents.Value, accountID, mailbox string) (string, error) {
+	refs, err := n.mailboxRefs(account)
+	if err != nil {
+		return "", err
+	}
+	pinned := norm.NFC.String(mailbox)
+	var match string
+	for _, candidate := range refs {
+		name := norm.NFC.String(candidate.name)
+		if name != pinned && !strings.HasSuffix(pinned, "/"+name) {
+			continue
+		}
+		candidate.ref, err = n.get(candidate.ref)
+		if err != nil {
+			return "", err
+		}
+		if !nativeReference(candidate.ref) {
+			return "", fmt.Errorf("Mail returned an invalid verification mailbox reference")
+		}
+		parts, root, err := n.mailboxHierarchy(candidate, accountID)
+		if err != nil {
+			return "", err
+		}
+		if norm.NFC.String(strings.Join(parts, "/")) != pinned {
+			continue
+		}
+		for _, part := range parts {
+			if strings.Contains(part, "/") {
+				return "", fmt.Errorf("pinned mailbox contains an ambiguous path separator")
+			}
+		}
+		path, err := n.accountRelativeIndexPath(parts, root, accountID)
+		if err != nil {
+			return "", err
+		}
+		if match != "" && norm.NFC.String(match) != norm.NFC.String(path) {
+			return "", fmt.Errorf("pinned mailbox maps to multiple physical index paths")
+		}
+		match = path
+	}
+	if match == "" {
+		return "", notFound("pinned mailbox", mailbox)
+	}
+	return match, nil
+}
+
+func (n *nativeMail) accountRelativeIndexPath(parts []string, root appleevents.Value, accountID string) (string, error) {
+	rootID, err := n.get(appleevents.Property("ID  ", root))
+	if err != nil && !nativeMissing(err) {
+		return "", err
+	}
+	if rootID.Kind == "string" && rootID.Text == accountID && len(parts) > 1 {
+		return strings.Join(parts[1:], "/"), nil
+	}
+	owner, err := n.get(appleevents.Property("mact", root))
+	if err != nil {
+		return "", err
+	}
+	id, err := n.stringProperty("ID  ", owner)
+	if err != nil {
+		return "", err
+	}
+	if id != accountID {
+		return "", fmt.Errorf("outermost mailbox belongs to a different account")
+	}
+	return strings.Join(parts, "/"), nil
+}
+
 // moveDeleteToTrash uses the pinned physical destination literally. Generic
 // move aliases (for example Archive) must never reinterpret a special Trash.
 func (c *Client) moveDeleteToTrash(item *BatchItem) error {
@@ -225,7 +339,7 @@ function uniqueTrashAccount(mail, name) {
  trashAccountID(accounts[0]);
  return accounts[0];
 }
-function trashCanonicalIdentity(box, accountID) {
+function trashMailboxHierarchy(box, accountID) {
  const owner = box.account();
  if (!owner || trashAccountID(owner) !== accountID) throw new Error('Mailbox resolved outside requested account');
  const parts = [];
@@ -236,14 +350,17 @@ function trashCanonicalIdentity(box, accountID) {
   parts.unshift(name);
   let parent;
   try { parent = current.container(); } catch (e) {
-   if (e.errorNumber === -1728) return JSON.stringify(parts);
+   if (e.errorNumber === -1728) return {parts: parts, root: current};
    throw e;
   }
-  if (parent === null || parent === undefined) return JSON.stringify(parts);
+  if (parent === null || parent === undefined) return {parts: parts, root: current};
   if (depth === 32) throw new Error('Mailbox hierarchy exceeds 32 levels');
   current = parent;
  }
  throw new Error('Mailbox path is unavailable');
+}
+function trashCanonicalIdentity(box, accountID) {
+ return JSON.stringify(trashMailboxHierarchy(box, accountID).parts);
 }
 function trashCanonicalPath(box, accountID) {
  return JSON.parse(trashCanonicalIdentity(box, accountID)).join('/');
@@ -263,7 +380,7 @@ function trashMailboxForAccount(mail, account) {
 function trashPathForAccount(mail, account) {
  return trashCanonicalPath(trashMailboxForAccount(mail, account), trashAccountID(account));
 }
-function deleteSourceMailbox(account, requested, literal) {
+function deleteSourceMailbox(account, requested, literal, indexScope = false) {
  const id = trashAccountID(account);
  const matches = new Map();
  let visited = 0;
@@ -277,8 +394,14 @@ function deleteSourceMailbox(account, requested, literal) {
     (requested.indexOf('/') >= 0 && requested.normalize('NFC').endsWith('/' + name.normalize('NFC'))) ||
     (!literal && ['archive', 'all mail', '[gmail]/all mail', 'gmail/all mail'].includes(requested.toLowerCase()) && ['All Mail', 'Archive'].includes(name));
    if (candidate) {
-    const path = trashCanonicalPath(box, id);
-    if (requested.indexOf('/') < 0 || name.normalize('NFC') === requested.normalize('NFC') || path.normalize('NFC') === requested.normalize('NFC')) matches.set(trashCanonicalIdentity(box, id), box);
+    const hierarchy = trashMailboxHierarchy(box, id);
+    const exactPath = hierarchy.parts.join('/').normalize('NFC') === requested.normalize('NFC');
+    if (indexScope && exactPath) {
+     const scope = deleteIndexMailboxScopeFromHierarchy(hierarchy, id);
+     matches.set(JSON.stringify([hierarchy.parts, scope.path.normalize('NFC')]), scope);
+    } else if (!indexScope && (requested.indexOf('/') < 0 || name.normalize('NFC') === requested.normalize('NFC') || exactPath)) {
+     matches.set(JSON.stringify(hierarchy.parts), box);
+    }
    }
    walk(box, depth + 1);
   }
@@ -289,6 +412,19 @@ function deleteSourceMailbox(account, requested, literal) {
 }
 function deleteSourcePath(account, requested) {
  return trashCanonicalPath(deleteSourceMailbox(account, requested, true), trashAccountID(account));
+}
+function deleteIndexMailboxScope(account, requested) {
+ return deleteSourceMailbox(account, requested, true, true);
+}
+function deleteIndexMailboxScopeFromHierarchy({parts, root}, accountID) {
+ if (parts.some(part => part.includes('/'))) throw new Error('Pinned mailbox contains an ambiguous path separator');
+ let rootID;
+ try { if (typeof root.id === 'function') rootID = root.id(); } catch (e) {
+  if (e.errorNumber !== -1728) throw e;
+ }
+ if (rootID === accountID && parts.length > 1) return {path: parts.slice(1).join('/'), accountId: accountID};
+ else if (trashAccountID(root.account()) !== accountID) throw new Error('Outermost mailbox belongs to a different account');
+ return {path: parts.join('/'), accountId: accountID};
 }
 `
 }
