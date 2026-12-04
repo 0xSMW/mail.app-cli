@@ -59,6 +59,9 @@ static AXError FixtureSet(AXUIElementRef element, CFStringRef key, CFTypeRef val
 static AXError FixtureActions(AXUIElementRef element, CFArrayRef *actions) {
     *actions=(CFArrayRef)CFBridgingRetain(@[@"AXPress"]);return kAXErrorSuccess;
 }
+static Boolean FixtureTrusted(void) {
+    return true;
+}
 static AXError FixturePerform(AXUIElementRef element, CFStringRef action) {
     if ((__bridge FixtureNode *)element==fixtureDisclosure && CFEqual(action,kAXPressAction)) return FixtureSet((__bridge AXUIElementRef)fixtureParent,kAXDisclosingAttribute,kCFBooleanTrue);
     if ((__bridge FixtureNode *)element!=fixturePage || !CFEqual(action,kAXPressAction)) return kAXErrorFailure;
@@ -73,6 +76,7 @@ static AXError FixturePerform(AXUIElementRef element, CFStringRef action) {
 #define AXUIElementSetAttributeValue FixtureSet
 #define AXUIElementCopyActionNames FixtureActions
 #define AXUIElementPerformAction FixturePerform
+#define AXIsProcessTrusted FixtureTrusted
 #include MAIL_AX_SOURCE
 
 int main(int argc, char **argv) {
@@ -94,6 +98,23 @@ int main(int argc, char **argv) {
     fixtureWindow=Node(@"window",@{@"AXIdentifier":@"Mail.messageViewer.window.42"});Children(fixtureWindow,@[fixtureArea]);
     FixtureNode *root=Node(@"root",@{@"AXWindows":@[fixtureWindow]});
     MailArchiveAXSession *s=[MailArchiveAXSession new];s.root=root;s.window=fixtureWindow;s.table=fixtureTable;s.windowID=@"Mail.messageViewer.window.42";s.tried=[NSMutableArray array];s.expanded=[NSMutableArray array];
+    if ([scenario isEqual:@"select-reply"]) {
+        uintptr_t handle = (uintptr_t)(__bridge void *)s;
+        fixtureTable.attributes[@"AXRows"] = @[fixtureChild];
+        for (NSUInteger step = 0; step < 8; step++) {
+            if (step == 2) {
+                fixtureTable.attributes[@"AXRows"] = @[];
+                fixtureArea.attributes[@"AXChildren"] = @[fixtureTable];
+                [fixtureArea.attributes removeObjectForKey:@"AXVerticalScrollBar"];
+            }
+            int attempted;
+            char *reply = mail_ax_call("{\"op\":\"select\",\"subject\":\"Target\"}", &handle, &attempted);
+            if (!reply) return 1;
+            puts(reply);
+            free(reply);
+        }
+        return 0;
+    }
     BOOL offscreen=[scenario isEqual:@"offscreen"] || [scenario isEqual:@"no-progress"] || [scenario isEqual:@"moved-scroll"] || [scenario isEqual:@"async-scroll"] || [scenario isEqual:@"reset-top"] || [scenario isEqual:@"guard-scroll"];
     if (offscreen) fixtureTable.attributes[@"AXRows"]=@[];
     if ([scenario isEqual:@"reset-top"]) fixtureBar.attributes[@"AXValue"]=@0.5;
