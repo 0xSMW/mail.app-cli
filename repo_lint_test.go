@@ -111,7 +111,8 @@ func TestTrackedTextUsesReservedEmailDomains(t *testing.T) {
 		for i, line := range strings.Split(string(data), "\n") {
 			for _, m := range email.FindAllStringSubmatch(line, -1) {
 				domain := strings.TrimRight(m[1], ".")
-				if reservedEmailDomain.MatchString(domain) || allowedEmails[strings.ToLower(m[0])] == file {
+				allowedIn := allowedEmails[strings.ToLower(m[0])]
+				if reservedEmailDomain.MatchString(domain) || allowedIn == file || (allowedIn != "" && file == "repo_lint_test.go") {
 					continue
 				}
 				t.Errorf("%s:%d: %s is not a reserved example domain; fictionalize it (example.com, *.test, *.invalid)", file, i+1, m[0])
