@@ -3,6 +3,7 @@ package mail
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -114,5 +115,15 @@ printf '%s\n' 'mail-app-cli-phase {"name":"archive","state":"start"}' >&2
 	}
 	if len(execution.Events) != 2 || timeoutErr.Trace == nil || timeoutErr.Trace.LastCompleted != "viewer-created" || timeoutErr.Trace.Pending != "archive" {
 		t.Fatalf("execution = %#v, trace = %#v", execution, timeoutErr.Trace)
+	}
+}
+
+func TestTestsNeverShareTheUserAutomationLock(t *testing.T) {
+	path, err := automationLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache, err := os.UserCacheDir(); err == nil && strings.HasPrefix(path, cache) {
+		t.Fatalf("tests use the shared user automation lock %s; set MAIL_APP_CLI_AUTOMATION_LOCK_PATH in TestMain", path)
 	}
 }
