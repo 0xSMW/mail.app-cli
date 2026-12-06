@@ -112,3 +112,45 @@ printf '%s' '[{"id":"personal","name":"Personal","enabled":true},{"id":"work","n
 		t.Fatalf("requireAccount error = %v, want live account choice", err)
 	}
 }
+
+// An unreadable Envelope Index is "read failed", never "absent": every ID
+// resolver either falls back with a notice or returns an error that keeps the
+// cause and is not classified not_found.
+func TestIndexReadFailureNeverBecomesNotFound(t *testing.T) {
+	indexErr := errors.New("index access denied")
+	resolvers := map[string]func(a *application) error{
+		"locateMessages": func(a *application) error {
+			_, _, err := a.locateMessages([]string{"12345", "12346"})
+			return err
+		},
+		"locateIndexed": func(a *application) error {
+			_, err := a.locateIndexed([]string{"12345", "12346"})
+			return err
+		},
+		"locateSelectedMessages": func(a *application) error {
+			_, _, _, err := a.locateSelectedMessages([]string{"12345", "12346"})
+			return err
+		},
+		"gmailLabelRequests": func(a *application) error {
+			_, _, err := a.gmailLabelRequests([]string{"12345", "12346"})
+			return err
+		},
+	}
+	for name, resolve := range resolvers {
+		for _, scoped := range []bool{false, true} {
+			a := newApplication()
+			a.resolved.Account = config.Value{Value: "Example Account", Source: config.SourceFlag}
+			if scoped {
+				a.resolved.Mailbox = config.Value{Value: "INBOX", Source: config.SourceFlag}
+			}
+			a.messageLocator = func([]string) (map[string]mail.MessageLocation, error) { return nil, indexErr }
+			err := resolve(a)
+			if err == nil {
+				continue
+			}
+			if clierr.Classify(err).Code == clierr.CodeNotFound || !errors.Is(err, indexErr) {
+				t.Errorf("%s (scoped=%v): index failure became %q without its cause: %v", name, scoped, clierr.Classify(err).Code, err)
+			}
+		}
+	}
+}
