@@ -134,6 +134,12 @@ func (n *nativeMail) mailbox(account appleevents.Value, name string) (appleevent
 // mailboxExact keeps a persisted mutation destination literal. Alias lookup
 // is confined to mailbox(), before an operation chooses its destination.
 func (n *nativeMail) mailboxExact(account appleevents.Value, name string) (appleevents.Value, error) {
+	return n.mailboxNamed(account, name, false)
+}
+
+// Discovered recipient scopes are account-relative index paths. A mailbox
+// with the same leaf name in a different folder cannot satisfy that scope.
+func (n *nativeMail) mailboxNamed(account appleevents.Value, name string, physical bool) (appleevents.Value, error) {
 	refs, err := n.mailboxRefs(account)
 	if err != nil {
 		return appleevents.Value{}, err
@@ -163,11 +169,12 @@ func (n *nativeMail) mailboxExact(account appleevents.Value, name string) (apple
 	}
 	var matches []match
 	for _, candidate := range candidates {
-		identity, path, err := n.canonicalMailbox(candidate, expectedID)
+		identity, path, err := n.canonicalMailboxPath(candidate, expectedID, physical)
 		if err != nil {
 			return appleevents.Value{}, err
 		}
-		if strings.Contains(name, "/") && norm.NFC.String(candidate.name) != comparisonName && norm.NFC.String(path) != comparisonName {
+		pathMatches := norm.NFC.String(path) == comparisonName || strings.EqualFold(name, "INBOX") && strings.EqualFold(path, "INBOX")
+		if !pathMatches && (physical || strings.Contains(name, "/") && norm.NFC.String(candidate.name) != comparisonName) {
 			continue
 		}
 		if !seen[identity] {
@@ -189,7 +196,7 @@ func (n *nativeMail) mailboxExact(account appleevents.Value, name string) (apple
 	if resolved.Kind != "object" && resolved.Kind != "opaque" {
 		return appleevents.Value{}, fmt.Errorf("Mail returned %s for resolved mailbox; expected object reference", resolved.Kind)
 	}
-	identity, path, err := n.canonicalMailbox(nativeMailboxRef{ref: resolved, name: selected.candidate.name}, expectedID)
+	identity, path, err := n.canonicalMailboxPath(nativeMailboxRef{ref: resolved, name: selected.candidate.name}, expectedID, physical)
 	if err != nil {
 		return appleevents.Value{}, err
 	}
@@ -203,7 +210,11 @@ func (n *nativeMail) mailboxExact(account appleevents.Value, name string) (apple
 // from distinct mailboxes sharing a leaf name. Only matching candidates incur
 // owner and ancestor reads; hundreds of unrelated label leaves stay bulk reads.
 func (n *nativeMail) canonicalMailbox(candidate nativeMailboxRef, expectedAccountID string) (string, string, error) {
-	parts, _, err := n.mailboxHierarchy(candidate, expectedAccountID)
+	return n.canonicalMailboxPath(candidate, expectedAccountID, false)
+}
+
+func (n *nativeMail) canonicalMailboxPath(candidate nativeMailboxRef, expectedAccountID string, physical bool) (string, string, error) {
+	parts, root, err := n.mailboxHierarchy(candidate, expectedAccountID)
 	if err != nil {
 		return "", "", err
 	}
@@ -211,6 +222,10 @@ func (n *nativeMail) canonicalMailbox(candidate nativeMailboxRef, expectedAccoun
 	identity, err := json.Marshal(identityParts)
 	if err != nil {
 		return "", "", err
+	}
+	if physical {
+		path, err := n.accountRelativeIndexPath(parts, root, expectedAccountID)
+		return string(identity), path, err
 	}
 	return string(identity), strings.Join(parts, "/"), nil
 }

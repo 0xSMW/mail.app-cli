@@ -131,6 +131,10 @@ func (c *Client) getMessageContentBatch(accountName, mailboxName string, ids []s
 		return nil, err
 	}
 
+	if recipientQueryPhysicalMailbox(c.Context(), accountName, mailboxName) {
+		return c.getLegacyPhysicalMessageContentBatch(accountName, mailboxName, encodedIDs, timeout)
+	}
+
 	script := fmt.Sprintf(`
 const mail = Application('Mail');
 const requestedMailbox = '%s';
@@ -160,6 +164,31 @@ try {
 JSON.stringify(result);
 `, escapeJSString(mailboxName), string(encodedIDs), jxaMailboxLookupHelper(), jxaMessageByIdHelper(), escapeJSString(accountName), jxaMailboxLookupExpression(mailboxName))
 
+	var contentByID map[string]string
+	if err := c.runJXAJSON(script, timeout, "content", &contentByID); err != nil {
+		return nil, err
+	}
+	return contentByID, nil
+}
+
+// Read bodies from the same physical mailbox that established the match.
+func (c *Client) getLegacyPhysicalMessageContentBatch(account, mailbox string, ids []byte, timeout time.Duration) (map[string]string, error) {
+	script := fmt.Sprintf(`
+const mail = Application('Mail');
+%s
+const account = recipientAccount(mail, '%s');
+const mailbox = recipientMailbox(account, '%s', false, true);
+if (!mailbox) throw new Error('mailbox not found in requested content scope');
+const result = {};
+for (const id of %s) {
+	const matches = mailbox.messages.whose({id:{_equals:Number(id)}})();
+	if (matches.length !== 1 || String(matches[0].id()) !== id) {
+		throw new Error('message not found in requested content scope: ' + id);
+	}
+	result[id] = matches[0].content() || '';
+}
+JSON.stringify(result);
+`, jxaRecipientScopeHelper, escapeJSString(account), escapeJSString(mailbox), ids)
 	var contentByID map[string]string
 	if err := c.runJXAJSON(script, timeout, "content", &contentByID); err != nil {
 		return nil, err

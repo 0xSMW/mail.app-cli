@@ -185,3 +185,29 @@ func TestUnsubscribeCheckpointRejectsUnsafeDestinations(t *testing.T) {
 		})
 	}
 }
+
+func TestUnsubscribeCheckpointLoadsVersion331(t *testing.T) {
+	// Produced by saveUnsubscribeCheckpoint in v3.3.1 with a pending scan message.
+	fixture := `{"kind":"unsubscribe-discovery","version":1,"checksum":"916cd6d3ad851ed1d8491c7759bc1b12bc99e693521b09fb6d2f125a9fe03675",` +
+		`"scopes":[{"account":"Synthetic","mailbox":"INBOX"}],"since":"","cursor":"","traversalComplete":true,` +
+		`"coverage":[{"account":"Synthetic","mailbox":"INBOX","count":1,"truncated":false,"exhausted":true,"remaining":0}],` +
+		`"pending":[{"account":"Synthetic","bccRecipients":[],"ccRecipients":[],"content":"","dateReceived":"2026-11-12T12:00:00Z",` +
+		`"dateSent":"2026-11-12T12:00:00Z","deleted":false,"flagged":false,"id":"42","mailbox":"INBOX","mailboxes":["INBOX"],` +
+		`"messageSize":100,"read":false,"rfcMessageId":"\u003c42@fixture.test\u003e","sender":"sender@fixture.test","subject":"Saved message",` +
+		`"toRecipients":["recipient@fixture.test"]}],"observations":[],"pages":1,"startedAt":"2026-11-12T12:00:00Z","endedAt":"2026-11-12T12:00:01Z"}`
+	path := filepath.Join(t.TempDir(), "unsubscribe.json")
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, exists, err := loadUnsubscribeCheckpoint(path, unsubscribeCheckpointTestRequest())
+	if err != nil || !exists {
+		t.Fatalf("load legacy checkpoint: exists=%v err=%v", exists, err)
+	}
+	if !loaded.TraversalComplete || len(loaded.Pending) != 1 {
+		t.Fatalf("loaded state = %+v", loaded)
+	}
+	message := loaded.Pending[0]
+	if message.ID != "42" || len(message.Mailboxes) != 1 || message.Mailboxes[0] != "INBOX" || message.RecipientStatus != (RecipientStatus{}) {
+		t.Fatalf("loaded pending message = %+v", message)
+	}
+}

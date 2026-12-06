@@ -26,6 +26,9 @@ type Event struct {
 	ID      string           `json:"id"`
 	Params  map[string]Value `json:"params,omitempty"`
 	Timeout time.Duration    `json:"-"`
+	// MaxReplyBytes bounds the flattened native descriptor before it is
+	// decoded and transferred to Go. Zero uses the unrestricted transport.
+	MaxReplyBytes int `json:"-"`
 }
 
 type Stats struct {

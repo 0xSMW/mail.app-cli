@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -20,6 +22,7 @@ var ErrInvalidScanCheckpoint = errors.New("invalid scan checkpoint")
 
 const maxScanCheckpointBytes = 64 << 20
 const scanCheckpointLockSuffix = ".lck"
+const scanCheckpointVersion = 3
 
 type ScanCheckpointProvenance struct {
 	Path                 string `json:"path"`
@@ -32,10 +35,13 @@ type ScanCheckpointProvenance struct {
 }
 
 type checkpointRequest struct {
-	Scopes []SearchMailbox `json:"scopes"`
-	Query  string          `json:"query"`
-	Since  string          `json:"since"`
-	Unread bool            `json:"unread"`
+	Scopes         []SearchMailbox `json:"scopes"`
+	Query          string          `json:"query"`
+	Since          string          `json:"since"`
+	Unread         bool            `json:"unread"`
+	WithRecipients bool            `json:"withRecipients,omitempty"`
+	Recipient      string          `json:"recipient,omitempty"`
+	Flagged        bool            `json:"flagged,omitempty"`
 }
 type scanCheckpoint struct {
 	Checksum    string            `json:"checksum"`
@@ -46,7 +52,7 @@ type scanCheckpoint struct {
 }
 
 func checkpointIdentity(req ScanRequest) checkpointRequest {
-	return checkpointRequest{req.Scopes, req.Query, req.Since, req.Unread}
+	return checkpointRequest{req.Scopes, req.Query, req.Since, req.Unread, req.WithRecipients, req.Recipient, req.Flagged}
 }
 func checkpointFingerprint(req checkpointRequest) string {
 	data, _ := json.Marshal(req)
@@ -110,17 +116,32 @@ func loadScanCheckpoint(path string, req ScanRequest) (scanCheckpoint, bool, err
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return state, false, checkpointError("trailing data")
 	}
-	if state.Version != 1 || state.Fingerprint != checkpointFingerprint(state.Request) || state.Fingerprint != checkpointFingerprint(checkpointIdentity(req)) {
+	if state.Version < 1 || state.Version > scanCheckpointVersion ||
+		state.Fingerprint != checkpointFingerprint(state.Request) || state.Fingerprint != checkpointFingerprint(checkpointIdentity(req)) {
 		return state, false, checkpointError("different scopes or filters, or unsupported/corrupt state; use original flags or --restart-checkpoint")
 	}
 	if state.Checksum != checkpointChecksum(state) {
 		return state, false, checkpointError("checkpoint integrity check failed")
 	}
+	// Version 1 predates the recipient and flagged filters. Version 2 may
+	// have counted the same recipient candidates on several failed pages.
+	if state.Version == 1 && (req.WithRecipients || req.Recipient != "" || req.Flagged || state.Result.RecipientCoverage != nil) {
+		return state, false, checkpointError("version 1 does not support recipient or flagged options")
+	}
+	if state.Version == 2 && req.Recipient != "" {
+		for _, coverage := range state.Result.Coverage {
+			if coverage.RecipientUnknown > 0 || slices.ContainsFunc(coverage.Errors, func(err string) bool {
+				return strings.HasPrefix(err, "recipient match unavailable for ")
+			}) {
+				return state, false, checkpointError("legacy recipient retries may have counted candidates more than once; use --restart-checkpoint")
+			}
+		}
+	}
 	if err := validateCheckpointState(state, req); err != nil {
 		return state, false, err
 	}
-	if state.Result.Complete {
-		return state, false, checkpointError("traversal already completed; use --restart-checkpoint for a fresh scan")
+	if state.Result.NextCursor == "" {
+		return state, false, checkpointError("traversal already exhausted; use --restart-checkpoint for a fresh scan")
 	}
 	return state, true, nil
 }
@@ -143,36 +164,44 @@ func validateCheckpointState(state scanCheckpoint, req ScanRequest) error {
 		}
 	}
 	var cursor scanCursor
-	if !r.Complete {
-		if r.NextCursor == "" {
-			return checkpointError("unfinished traversal has no cursor")
-		}
+	if r.NextCursor != "" {
 		var err error
 		cursor, err = decodeScanCursor(r.NextCursor, req, scopes)
 		if err != nil {
 			return checkpointError("cursor mismatch: %v", err)
 		}
-	} else if r.NextCursor != "" {
-		return checkpointError("completed traversal has a cursor")
 	}
 	allowed := map[string]map[string]bool{}
+	exhausted, complete := true, true
 	for i, scope := range scopes {
 		c := r.Coverage[i]
-		if c.SearchMailbox != scope || c.Count < 0 || c.Remaining < 0 || c.Exhausted && (c.Remaining != 0 || c.Error != "" || c.Truncated) {
+		if c.SearchMailbox != scope || c.Count < 0 || c.Remaining < 0 || c.Inspected < 0 ||
+			c.Exhausted && (c.Remaining != 0 || c.Error != "" || c.Truncated) {
 			return checkpointError("invalid coverage")
 		}
-		if !r.Complete {
+		if req.Recipient != "" {
+			if c.RecipientUnknown < len(c.UnknownRecipientIDs) || (c.RecipientUnknown == 0) != (len(c.UnknownRecipientIDs) == 0) ||
+				!validUnknownRecipientIDs(c.UnknownRecipientIDs) || c.Inspected-c.Count < c.RecipientUnknown {
+				return checkpointError("invalid recipient coverage")
+			}
+		} else if c.Inspected != 0 || c.RecipientUnknown != 0 || len(c.UnknownRecipientIDs) > 0 {
+			return checkpointError("unexpected recipient filter coverage")
+		}
+		if r.NextCursor != "" {
 			s := cursor.Scopes[i]
-			if s.Done != c.Exhausted || s.Done && s.After != nil || !s.Done && c.Truncated && s.After == nil || s.After != nil && s.After.ID <= 0 {
+			if s.Done != c.Exhausted || c.Truncated && s.After == nil || s.RecipientUnknown != c.RecipientUnknown {
 				return checkpointError("cursor and coverage disagree")
 			}
-		} else if !c.Exhausted {
-			return checkpointError("completed traversal has unfinished coverage")
 		}
+		exhausted = exhausted && c.Exhausted
+		complete = complete && c.Exhausted && c.RecipientUnknown == 0
 		if allowed[scope.Account] == nil {
 			allowed[scope.Account] = map[string]bool{}
 		}
 		allowed[scope.Account][scope.Mailbox] = true
+	}
+	if exhausted != (r.NextCursor == "") || r.Complete != complete {
+		return checkpointError("invalid traversal completion")
 	}
 	seen := map[string]bool{}
 	for _, m := range r.Messages {
@@ -191,6 +220,36 @@ func validateCheckpointState(state scanCheckpoint, req ScanRequest) error {
 	}
 	return nil
 }
+
+func validUnknownRecipientIDs(ids []string) bool {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		n, err := strconv.ParseInt(id, 10, 64)
+		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
+func mergeUnknownRecipientIDs(previous, current []string) []string {
+	if len(current) == 0 {
+		return previous
+	}
+	seen := make(map[string]bool, len(previous)+len(current))
+	ids := make([]string, 0, len(previous)+len(current))
+	for _, batch := range [][]string{previous, current} {
+		for _, id := range batch {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
+
 func saveScanCheckpoint(path string, state scanCheckpoint) error {
 	state.Checksum = checkpointChecksum(state)
 	data, err := json.Marshal(state)
@@ -262,16 +321,17 @@ func scanCheckpointMessages(req ScanRequest, read func(SearchMailbox, int, *Scan
 		return ScanResult{}, err
 	}
 	defer release()
-	state := scanCheckpoint{Version: 1, Request: checkpointIdentity(req), Fingerprint: checkpointFingerprint(checkpointIdentity(req))}
+	identity := checkpointIdentity(req)
+	state := scanCheckpoint{Version: scanCheckpointVersion, Request: identity, Fingerprint: checkpointFingerprint(identity)}
 	resumed := false
 	if !req.RestartCheckpoint {
-		var err error
-		state, resumed, err = loadScanCheckpoint(path, req)
+		old, found, err := loadScanCheckpoint(path, req)
 		if err != nil {
 			return ScanResult{}, err
 		}
-		if !resumed {
-			state = scanCheckpoint{Version: 1, Request: checkpointIdentity(req), Fingerprint: checkpointFingerprint(checkpointIdentity(req))}
+		if found {
+			state.Result = old.Result
+			resumed = true
 		}
 	}
 	pageReq := req
@@ -297,8 +357,14 @@ func scanCheckpointMessages(req ScanRequest, read func(SearchMailbox, int, *Scan
 		result.Checkpoint.ObservationStartedAt = old.StartedAt
 		result.Checkpoint.Pages = old.Checkpoint.Pages + 1
 		for i := range result.Coverage {
-			result.Coverage[i].Count += old.Coverage[i].Count
-			result.Coverage[i].Errors = append(append([]string{}, old.Coverage[i].Errors...), result.Coverage[i].Errors...)
+			coverage, previous := &result.Coverage[i], old.Coverage[i]
+			if req.Recipient == "" {
+				coverage.Count += previous.Count
+			} else {
+				coverage.UnknownRecipientIDs = mergeUnknownRecipientIDs(previous.UnknownRecipientIDs, coverage.UnknownRecipientIDs)
+			}
+			coverage.Inspected += previous.Inspected
+			coverage.Errors = append(append([]string{}, previous.Errors...), coverage.Errors...)
 		}
 		result.Messages = append([]ScanMessage{}, old.Messages...)
 		indices := map[string]int{}
@@ -308,6 +374,9 @@ func scanCheckpointMessages(req ScanRequest, read func(SearchMailbox, int, *Scan
 		for _, m := range page.Messages {
 			key := m.Account + "\x00" + m.ID
 			if i, ok := indices[key]; ok {
+				if req.WithRecipients {
+					mergeRecipientEvidence(&result.Messages[i].Message, m.Message)
+				}
 				for _, box := range m.Mailboxes {
 					if !slices.Contains(result.Messages[i].Mailboxes, box) {
 						result.Messages[i].Mailboxes = append(result.Messages[i].Mailboxes, box)
@@ -320,6 +389,20 @@ func scanCheckpointMessages(req ScanRequest, read func(SearchMailbox, int, *Scan
 		}
 		sort.SliceStable(result.Messages, func(i, j int) bool { return result.Messages[i].DateReceived > result.Messages[j].DateReceived })
 	}
+	if req.Recipient != "" {
+		// Retried pages can return already-confirmed matches. Count each
+		// accumulated identity once per mailbox membership.
+		for i := range result.Coverage {
+			coverage := &result.Coverage[i]
+			coverage.Count = 0
+			for _, message := range result.Messages {
+				if message.Account == coverage.Account && slices.Contains(message.Mailboxes, coverage.Mailbox) {
+					coverage.Count++
+				}
+			}
+		}
+	}
+	updateScanRecipientCoverage(&result, req.WithRecipients)
 	state.Result = result
 	if err := validateCheckpointState(state, req); err != nil {
 		return ScanResult{}, err

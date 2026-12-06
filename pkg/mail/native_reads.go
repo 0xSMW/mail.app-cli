@@ -474,20 +474,18 @@ func (c *Client) nativeMessageDetails(account, mailbox, id string, timeout time.
 			return err
 		}
 		if err := n.phase("recipients", func() error {
-			var err error
-			message.ToRecipients, err = n.recipients(ref, "trcp")
-			if err != nil {
-				return err
+			for i, class := range []string{"trcp", "crcp", "brcp"} {
+				values, err := n.recipients(ref, class)
+				if err != nil {
+					return err
+				}
+				populateMailRecipientCollection(recipientFields(message)[i], values)
 			}
-			message.CcRecipients, err = n.recipients(ref, "crcp")
-			if err != nil {
-				return err
-			}
-			message.BccRecipients, err = n.recipients(ref, "brcp")
-			return err
+			return nil
 		}); err != nil {
 			return err
 		}
+
 		message.BodyDiagnostics = diskDiagnostics
 		trimBodyAlternatives(diskDiagnostics, c.shared.bodyAlternatives)
 		return n.phase("content", func() error {
@@ -546,16 +544,25 @@ func (c *Client) nativeMessageDetails(account, mailbox, id string, timeout time.
 func (c *Client) nativeMessageContentBatch(account, mailbox string, ids []string, timeout time.Duration) (map[string]string, error) {
 	result := make(map[string]string, len(ids))
 	err := c.withNativeAutomation(timeout, func(n *nativeMail) error {
-		acc, err := n.account(account)
-		if err != nil {
-			return err
-		}
-		box, err := n.mailbox(acc, mailbox)
-		if err != nil {
-			return err
+		var reference func(string) (appleevents.Value, error)
+		if recipientQueryPhysicalMailbox(n.ctx, account, mailbox) {
+			refs := newRecipientReferenceCache()
+			reference = func(id string) (appleevents.Value, error) {
+				return n.recipientMessageReferenceWithCache(account, mailbox, id, refs)
+			}
+		} else {
+			acc, err := n.account(account)
+			if err != nil {
+				return err
+			}
+			box, err := n.mailbox(acc, mailbox)
+			if err != nil {
+				return err
+			}
+			reference = func(id string) (appleevents.Value, error) { return n.message(box, id) }
 		}
 		for _, id := range ids {
-			ref, err := n.message(box, id)
+			ref, err := reference(id)
 			if err != nil {
 				return err
 			}

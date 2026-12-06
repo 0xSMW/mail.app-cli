@@ -34,12 +34,23 @@ func TestReadCheckpointRetriesOnlyFailedReadsAndRefreshesMetadata(t *testing.T) 
 	path := filepath.Join(t.TempDir(), "read.json")
 	refs := checkpointRefs("1", "2", "3")
 	calls := map[string]int{}
+	recipientStatus := RecipientStatus{
+		To:          RecipientFieldStatus{State: "available", Source: "disk"},
+		Cc:          RecipientFieldStatus{State: "available", Source: "disk"},
+		Bcc:         RecipientFieldStatus{State: "available", Source: "disk"},
+		DeliveredTo: RecipientFieldStatus{State: "available", Source: "disk"},
+		OriginalTo:  RecipientFieldStatus{State: "partial", Source: "disk", Error: "malformed repetition"},
+	}
 	read := func(ref MessageRef, _ int) (*Message, *PhaseTrace, error) {
 		calls[ref.MessageID]++
 		if ref.MessageID == "2" && calls["2"] == 1 {
 			return nil, &PhaseTrace{Pending: "content"}, context.DeadlineExceeded
 		}
-		return checkpointMessage(ref.MessageID), nil, nil
+		m := checkpointMessage(ref.MessageID)
+		m.DeliveredTo = []string{"delivered@fixture.test"}
+		m.OriginalTo = []string{"original@fixture.test"}
+		m.RecipientStatus = recipientStatus
+		return m, nil, nil
 	}
 	metadata := func(ref MessageRef) (*Message, error) {
 		m := checkpointMessage(ref.MessageID)
@@ -69,6 +80,9 @@ func TestReadCheckpointRetriesOnlyFailedReadsAndRefreshesMetadata(t *testing.T) 
 		m := next.Items[i].Message
 		if !m.Read || !m.Flagged || m.Mailbox != "Archive" || m.Content != fmt.Sprintf("full extracted body %d", i+1) || len(m.Links) != 1 || m.LinkStatus == nil || !m.LinkStatus.Complete || m.Unsubscribe == nil || m.InReplyTo != "<thread@fixture.test>" || strings.Join(m.ToRecipients, ",") != "recipient@fixture.test" || strings.Join(m.CcRecipients, ",") != "copy@fixture.test" || strings.Join(m.BccRecipients, ",") != "hidden@fixture.test" {
 			t.Fatalf("stale metadata/body: %+v", m)
+		}
+		if strings.Join(m.DeliveredTo, ",") != "delivered@fixture.test" || strings.Join(m.OriginalTo, ",") != "original@fixture.test" || m.RecipientStatus != recipientStatus {
+			t.Fatalf("cached recipient evidence lost: delivery=%v original=%v status=%+v", m.DeliveredTo, m.OriginalTo, m.RecipientStatus)
 		}
 	}
 	for _, phase := range []string{"metadata_started", "metadata_completed", "body_started", "body_completed", "item_completed", "completed"} {
@@ -277,5 +291,30 @@ func TestReadCheckpointRetainsFullSelectionAcrossMissingLocatedIDs(t *testing.T)
 		if err != nil || result.Complete || result.Items[0].Message != nil || !strings.Contains(result.Items[0].Error, "explicit account") || calls["1"] != 1 || calls["2"] != 1 {
 			t.Fatalf("account-changed=%+v calls=%v err=%v", result, calls, err)
 		}
+	}
+}
+
+func TestReadCheckpointLoadsVersion331(t *testing.T) {
+	// Produced by saveReadCheckpoint in v3.3.1 with a successful local body.
+	fixture := `{"version":1,"checksum":"98a6ed04bae9ea4d0f2ff7e0f68a44ff8c1dc1f17b007e651b2697595f4a1854",` +
+		`"selection":["42"],"mailBody":false,"alternatives":false,"result":{"items":[{"id":"42","account":"Synthetic","mailbox":"INBOX",` +
+		`"message":{"id":"42","rfcMessageId":"\u003c42@fixture.test\u003e","subject":"Saved message","sender":"sender@fixture.test",` +
+		`"dateSent":"2026-11-12T12:00:00Z","dateReceived":"2026-11-12T12:00:00Z","read":false,"flagged":false,"deleted":false,` +
+		`"messageSize":100,"content":"Extracted body","linkStatus":{"complete":true,"source":"disk"},"contentSource":"disk",` +
+		`"mailbox":"INBOX","account":"Synthetic","toRecipients":["recipient@fixture.test"],"ccRecipients":[],"bccRecipients":[],"links":[]}}],"complete":true}}`
+	path := filepath.Join(t.TempDir(), "read.json")
+	if err := os.WriteFile(path, []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadReadCheckpoint(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Result.Complete || len(loaded.Result.Items) != 1 {
+		t.Fatalf("loaded result = %+v", loaded.Result)
+	}
+	message := loaded.Result.Items[0].Message
+	if message == nil || message.Content != "Extracted body" || strings.Join(message.ToRecipients, ",") != "recipient@fixture.test" || message.RecipientStatus != (RecipientStatus{}) {
+		t.Fatalf("loaded message = %+v", message)
 	}
 }

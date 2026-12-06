@@ -144,6 +144,10 @@ func (c *Client) runJXAWithTimeout(script string, timeout time.Duration) (string
 }
 
 func runAutomation(parent context.Context, engine string, timeout time.Duration, args ...string) (string, error) {
+	return runAutomationWithOutputLimit(parent, engine, timeout, 0, args...)
+}
+
+func runAutomationWithOutputLimit(parent context.Context, engine string, timeout time.Duration, outputLimit int, args ...string) (string, error) {
 	lockCtx, cancelLockWait := context.WithTimeout(parent, automationLockTimeout)
 	defer cancelLockWait()
 
@@ -158,7 +162,7 @@ func runAutomation(parent context.Context, engine string, timeout time.Duration,
 	}
 	defer releaseProcessLock()
 
-	execution, err := runAutomationUnlocked(parent, engine, timeout, args...)
+	execution, err := runAutomationUnlockedWithOutputLimit(parent, engine, timeout, outputLimit, args...)
 	if err != nil {
 		return "", err
 	}
@@ -176,6 +180,26 @@ type automationExecution struct {
 // before releasing ownership. Completed phase records survive execution errors
 // and caller cancellation so the caller can recover resources it created.
 func runAutomationUnlocked(parent context.Context, engine string, timeout time.Duration, args ...string) (automationExecution, error) {
+	return runAutomationUnlockedWithOutputLimit(parent, engine, timeout, 0, args...)
+}
+
+type automationOutput struct {
+	buffer   bytes.Buffer
+	limit    int
+	overflow bool
+	cancel   context.CancelFunc
+}
+
+func (w *automationOutput) Write(p []byte) (int, error) {
+	if w.limit > 0 && len(p) > w.limit-w.buffer.Len() {
+		w.overflow = true
+		w.cancel()
+		return 0, fmt.Errorf("automation output exceeds %d bytes", w.limit)
+	}
+	return w.buffer.Write(p)
+}
+
+func runAutomationUnlockedWithOutputLimit(parent context.Context, engine string, timeout time.Duration, outputLimit int, args ...string) (automationExecution, error) {
 	if timeout <= 0 {
 		timeout = defaultAutomationTimeout
 	}
@@ -199,20 +223,23 @@ func runAutomationUnlocked(parent context.Context, engine string, timeout time.D
 	// Bound Wait even if a descendant retains inherited descriptors after the
 	// leader is cancelled. CommandContext invokes Cancel before this delay.
 	cmd.WaitDelay = automationWaitDelay
-	var out bytes.Buffer
-	var stderr bytes.Buffer
+	out := automationOutput{limit: outputLimit, cancel: cancelExecution}
+	stderr := automationOutput{limit: outputLimit, cancel: cancelExecution}
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return automationExecution{}, fmt.Errorf("%s error: %v - %s", engine, err, stderr.String())
+		return automationExecution{}, fmt.Errorf("%s error: %v - %s", engine, err, stderr.buffer.String())
 	}
 
 	started := time.Now()
 	err := cmd.Wait()
 	recordLegacyProcess(time.Since(started))
-	events, diagnostics := splitPhaseEvents(stderr.String())
-	execution := automationExecution{Output: strings.TrimSpace(out.String()), Events: events}
+	if out.overflow || stderr.overflow {
+		return automationExecution{}, fmt.Errorf("%s response exceeds %d bytes", engine, outputLimit)
+	}
+	events, diagnostics := splitPhaseEvents(stderr.buffer.String())
+	execution := automationExecution{Output: strings.TrimSpace(out.buffer.String()), Events: events}
 	if parentErr := parent.Err(); parentErr != nil {
 		return execution, parentErr
 	}

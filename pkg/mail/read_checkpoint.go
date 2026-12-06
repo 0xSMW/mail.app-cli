@@ -200,6 +200,9 @@ func cachedBodyWithFreshMetadata(cached, fresh Message) (*Message, error) {
 	fresh.ToRecipients = append([]string(nil), cached.ToRecipients...)
 	fresh.CcRecipients = append([]string(nil), cached.CcRecipients...)
 	fresh.BccRecipients = append([]string(nil), cached.BccRecipients...)
+	fresh.DeliveredTo = append([]string(nil), cached.DeliveredTo...)
+	fresh.OriginalTo = append([]string(nil), cached.OriginalTo...)
+	fresh.RecipientStatus = cached.RecipientStatus
 	return &fresh, nil
 }
 

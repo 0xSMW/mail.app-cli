@@ -9,18 +9,28 @@ func (c *Client) accountByName(accountName string) (*Account, error) {
 		account := cloneAccounts([]Account{*c.readAccountSnapshot})[0]
 		return &account, nil
 	}
-	if c.nativeEnabled() {
+	cachedOnly := c.Context().Value(recipientCachedAccountsOnly{}) != nil
+	var accounts []Account
+	if cachedOnly {
+		c.shared.accountsMu.Lock()
+		loaded := c.shared.accountsLoaded
+		accounts = cloneAccounts(c.shared.accounts)
+		c.shared.accountsMu.Unlock()
+		if !loaded {
+			return nil, fmt.Errorf("account identity unavailable in the local cache")
+		}
+	} else {
 		c.shared.accountsMu.Lock()
 		loaded := c.shared.accountsLoaded
 		c.shared.accountsMu.Unlock()
-		if !loaded {
+		if !loaded && c.nativeEnabled() {
 			return c.nativeAccountByName(accountName)
 		}
-	}
-
-	accounts, err := c.GetAccountsJSON()
-	if err != nil {
-		return nil, err
+		var err error
+		accounts, err = c.GetAccountsJSON()
+		if err != nil {
+			return nil, err
+		}
 	}
 	var found *Account
 	for _, account := range accounts {
