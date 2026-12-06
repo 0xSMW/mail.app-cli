@@ -384,7 +384,8 @@ func TestMarkdownLinksResolve(t *testing.T) {
 	// Bare repo paths in prose and help text, such as docs/gmail-labels.md.
 	path := regexp.MustCompile(`\b((?:docs|plans|scripts|skills)/[A-Za-z0-9_./-]+\.(?:md|py|json))\b`)
 	for _, file := range trackedFiles(t) {
-		if ext := filepath.Ext(file); ext != ".md" && ext != ".go" {
+		// eval/ records name files the ablation deleted, on purpose.
+		if ext := filepath.Ext(file); (ext != ".md" && ext != ".go") || strings.HasPrefix(file, "eval/") {
 			continue
 		}
 		data, err := os.ReadFile(file)
