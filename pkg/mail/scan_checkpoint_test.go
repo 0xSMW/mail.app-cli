@@ -169,6 +169,31 @@ func TestScanCheckpointExclusiveWriter(t *testing.T) {
 		}
 	}()
 	<-entered
+	// The old sidecar name is safe to use as a separate checkpoint. Restarting
+	// the live lock directory must fail before reading or replacing its inode.
+	legacy := req
+	legacy.Checkpoint, legacy.RestartCheckpoint = path+".lock", true
+	if _, err := scanMessages(legacy, func(SearchMailbox, int, *ScanPosition) (scanPage, error) { return scanPage{}, nil }); err != nil {
+		t.Errorf("restart at old lock path: %v", err)
+	}
+	collision := req
+	collision.Checkpoint, collision.RestartCheckpoint = path+scanCheckpointLockSuffix, true
+	lockBefore, err := os.Lstat(collision.Checkpoint)
+	if err != nil || !lockBefore.IsDir() {
+		t.Fatalf("missing lock directory: %v", err)
+	}
+	called := false
+	_, err = scanMessages(collision, func(SearchMailbox, int, *ScanPosition) (scanPage, error) {
+		called = true
+		return scanPage{}, nil
+	})
+	if !errors.Is(err, ErrInvalidScanCheckpoint) || called {
+		t.Errorf("restart at live lock path: read=%t error=%v", called, err)
+	}
+	lockAfter, err := os.Lstat(collision.Checkpoint)
+	if err != nil || !os.SameFile(lockBefore, lockAfter) {
+		t.Errorf("live lock inode changed: %v", err)
+	}
 	for _, restart := range []bool{false, true} {
 		second := req
 		second.Limit, second.RestartCheckpoint = 2, restart
@@ -221,19 +246,21 @@ func TestScanCheckpointReleasesAfterReadFailure(t *testing.T) {
 }
 
 func TestScanCheckpointRejectsUnsafeLock(t *testing.T) {
-	for _, kind := range []string{"public", "directory", "symlink"} {
+	for _, kind := range []string{"public directory", "regular file", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "scan.json")
-			lock := path + ".lock"
+			lock := path + scanCheckpointLockSuffix
 			var err error
 			switch kind {
-			case "public":
-				err = os.WriteFile(lock, nil, 0644)
-			case "directory":
-				err = os.Mkdir(lock, 0700)
+			case "public directory":
+				if err = os.Mkdir(lock, 0700); err == nil {
+					err = os.Chmod(lock, 0755)
+				}
+			case "regular file":
+				err = os.WriteFile(lock, []byte("untouched"), 0600)
 			case "symlink":
 				target := filepath.Join(filepath.Dir(path), "target")
-				if err = os.WriteFile(target, []byte("untouched"), 0600); err == nil {
+				if err = os.Mkdir(target, 0700); err == nil {
 					err = os.Symlink(target, lock)
 				}
 			}
@@ -247,6 +274,12 @@ func TestScanCheckpointRejectsUnsafeLock(t *testing.T) {
 			})
 			if !errors.Is(err, ErrInvalidScanCheckpoint) || called {
 				t.Fatalf("unsafe lock accepted: read=%t error=%v", called, err)
+			}
+			if kind == "regular file" {
+				data, err := os.ReadFile(lock)
+				if err != nil || string(data) != "untouched" {
+					t.Fatalf("lock collision changed existing file: %q %v", data, err)
+				}
 			}
 		})
 	}

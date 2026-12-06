@@ -2,6 +2,7 @@ package mail
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/0xSMW/mail.app-cli/v3/internal/appleevents"
@@ -221,6 +222,7 @@ func (n *nativeMail) pinnedIndexPath(account appleevents.Value, accountID, mailb
 	}
 	pinned := norm.NFC.String(mailbox)
 	var match string
+	var matchParts []string
 	for _, candidate := range refs {
 		name := norm.NFC.String(candidate.name)
 		if name != pinned && !strings.HasSuffix(pinned, "/"+name) {
@@ -249,10 +251,13 @@ func (n *nativeMail) pinnedIndexPath(account appleevents.Value, accountID, mailb
 		if err != nil {
 			return "", err
 		}
-		if match != "" && norm.NFC.String(match) != norm.NFC.String(path) {
+		// Normalize to find candidates, but keep the live hierarchy's exact
+		// spelling when deciding whether candidates are the same mailbox.
+		if match != "" && (match != path || !slices.Equal(matchParts, parts)) {
 			return "", fmt.Errorf("pinned mailbox maps to multiple physical index paths")
 		}
 		match = path
+		matchParts = parts
 	}
 	if match == "" {
 		return "", notFound("pinned mailbox", mailbox)

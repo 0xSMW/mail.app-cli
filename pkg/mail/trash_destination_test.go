@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/0xSMW/mail.app-cli/v3/internal/appleevents"
+	"github.com/0xSMW/mail.app-cli/v3/internal/mailindex"
 )
 
 func nativeTrashFixture(t *testing.T) (*nativeReadFixture, *Client) {
@@ -86,6 +87,42 @@ func TestDeleteIndexScopeDistinguishesAccountRootFromSameNamedFolder(t *testing.
 		if event.ID != "getd" {
 			t.Fatalf("verification scope resolution wrote to Mail: %+v", event)
 		}
+	}
+}
+
+func TestDeleteVerificationRejectsCanonicallyEquivalentLiveTrashHierarchies(t *testing.T) {
+	if !mailindex.Available() {
+		t.Skip("embedded SQLite unavailable")
+	}
+	t.Setenv("MAIL_APP_CLI_AUTOMATION_LOCK_PATH", filepath.Join(t.TempDir(), "automation.lock"))
+	f, client := nativeTrashFixture(t)
+	account := fixtureRef("mact", "a")
+	trash, decoy := fixtureRef("mbxp", "trash"), fixtureRef("mbxp", "decoy")
+	parent, decoyParent := fixtureRef("mbxp", "parent"), fixtureRef("mbxp", "decoy-parent")
+	const pinned = "Personal/Caf\u00e9/Trash"
+	f.properties["mbxp:trash"]["pnam"] = appleevents.String("Trash")
+	f.properties["mbxp:trash"]["mbxc"] = parent
+	f.properties["mbxp:parent"] = map[string]appleevents.Value{"pnam": appleevents.String("Caf\u00e9"), "mact": account, "mbxc": account}
+	f.properties["mbxp:decoy-parent"] = map[string]appleevents.Value{"pnam": appleevents.String("Cafe\u0301"), "mact": account, "mbxc": account}
+	f.properties["mbxp:decoy"] = map[string]appleevents.Value{"pnam": appleevents.String("Trash"), "mact": account, "mbxc": decoyParent}
+	f.boxes["mbxp:parent"] = []appleevents.Value{trash}
+	f.boxes["mbxp:decoy-parent"] = []appleevents.Value{decoy}
+	f.boxes["mact:a"] = append(f.boxes["mact:a"], parent)
+	// Mail can enumerate the same physical Trash both directly and under its parent.
+	scope, err := client.deleteIndexScope("Personal", pinned)
+	if err != nil || scope != (deleteIndexMailbox{Path: "Caf\u00e9/Trash", AccountID: "a"}) {
+		t.Fatalf("duplicate references to one mailbox: scope=%+v err=%v", scope, err)
+	}
+	f.boxes["mact:a"] = append(f.boxes["mact:a"], decoyParent)
+	snapshotSQLiteFixture(t, `
+insert into mailboxes(rowid,url) values (1,'imap://a/INBOX'),(2,'imap://a/Caf%C3%A9/Trash');
+insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0);`)
+	t.Setenv("MAIL_APP_CLI_ENVELOPE_INDEX_PATH", os.Getenv("SNAPSHOT_SQLITE_DATABASE"))
+	client.PrimeAccounts([]Account{{ID: "a", Name: "Personal"}})
+	items := []BatchItem{{ID: "101", Account: "Personal", SourceMailbox: "INBOX", TargetMailbox: pinned, Identity: snapshotTestIdentity(), Status: "succeeded"}}
+	verifyMutationRelocations(client, BatchOptions{Action: "delete", readOnlyVerification: true}, items, []time.Duration{0})
+	if got := items[0]; got.VerifyStatus != "applied_destination_unverified" || !strings.Contains(got.VerifyError, "multiple physical index paths") {
+		t.Fatalf("ambiguous live Trash hierarchy: status=%s error=%q", got.VerifyStatus, got.VerifyError)
 	}
 }
 

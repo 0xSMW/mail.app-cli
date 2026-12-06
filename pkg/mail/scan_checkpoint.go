@@ -19,6 +19,7 @@ import (
 var ErrInvalidScanCheckpoint = errors.New("invalid scan checkpoint")
 
 const maxScanCheckpointBytes = 64 << 20
+const scanCheckpointLockSuffix = ".lck"
 
 type ScanCheckpointProvenance struct {
 	Path                 string `json:"path"`
@@ -231,20 +232,21 @@ func saveScanCheckpoint(path string, state scanCheckpoint) error {
 
 // The lock covers loading, observation, and replacement: atomic rename alone
 // cannot prevent an older resume from overwriting a newer completed traversal.
-// Keep the lock file in place so concurrent processes always lock the same inode.
+// Keep the locked directory in place. A checkpoint file cannot replace it,
+// even if another writer tries to save to the same path.
 func lockScanCheckpoint(path string) (func(), error) {
-	lockPath := path + ".lock"
-	if err := validateCheckpointOptions(ScanRequest{Checkpoint: lockPath}); err != nil {
-		return nil, err
+	lockPath := path + scanCheckpointLockSuffix
+	if err := os.Mkdir(lockPath, 0700); err != nil && !os.IsExist(err) {
+		return nil, checkpointError("create lock directory: %v", err)
 	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	f, err := os.OpenFile(lockPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, checkpointError("open lock: %v", err)
+		return nil, checkpointError("open lock directory: %v", err)
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
 		f.Close()
-		return nil, checkpointError("lock must be a regular private file (0600)")
+		return nil, checkpointError("lock must be a private directory (0700)")
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
