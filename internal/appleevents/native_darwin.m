@@ -293,7 +293,20 @@ static NSDictionary *Decode(NSAppleEventDescriptor *desc, int depth) {
     return Opaque(desc);
 }
 
-char *mail_ae_call(const char *json, int send_event, long timeout_ticks, int *attempted_out) {
+static BOOL ReplyExceedsLimit(NSAppleEventDescriptor *descriptor, long limit) {
+    return limit > 0 && descriptor && AESizeOfFlattenedDesc(descriptor.aeDesc) > limit;
+}
+
+static BOOL ReplyParamExceedsLimit(NSAppleEventDescriptor *reply, AEKeyword keyword, long limit) {
+    Size size = 0;
+    return limit > 0 && AESizeOfParam(reply.aeDesc, keyword, NULL, &size) == noErr && size > limit;
+}
+
+static void FailReplyLimit(long limit) {
+    Fail(errAECoercionFail, [NSString stringWithFormat:@"Native Apple Event reply descriptor exceeds %ld bytes", limit]);
+}
+
+char *mail_ae_call(const char *json, int send_event, long timeout_ticks, long max_reply_bytes, int *attempted_out) {
     @autoreleasepool {
         BOOL attempted = NO;
         NSTimeInterval permissionMS = 0, dispatchMS = 0;
@@ -340,11 +353,18 @@ char *mail_ae_call(const char *json, int send_event, long timeout_ticks, int *at
                 NSAppleEventDescriptor *errorNumber = [response paramDescriptorForKeyword:keyErrorNumber];
                 if (errorNumber && errorNumber.int32Value != 0) {
                     if (errorNumber.int32Value == errAEEventNotPermitted || errorNumber.int32Value == errAEEventWouldRequireUserConsent) InvalidatePermission(eventClass, eventID);
-                    NSString *message = [response paramDescriptorForKeyword:keyErrorString].stringValue ?: @"Mail rejected the Apple Event";
+                    NSString *message = nil;
+                    if (!ReplyParamExceedsLimit(response, keyErrorString, max_reply_bytes)) {
+                        NSAppleEventDescriptor *errorMessage = [response paramDescriptorForKeyword:keyErrorString];
+                        if (!ReplyExceedsLimit(errorMessage, max_reply_bytes)) message = errorMessage.stringValue;
+                    }
+                    message = message ?: @"Mail rejected the Apple Event";
                     Fail(errorNumber.int32Value, message);
                 }
+                if (ReplyParamExceedsLimit(response, keyDirectObject, max_reply_bytes)) FailReplyLimit(max_reply_bytes);
                 result = [response paramDescriptorForKeyword:keyDirectObject];
             }
+            if (ReplyExceedsLimit(result, max_reply_bytes)) FailReplyLimit(max_reply_bytes);
             output = @{@"value": Decode(result, 0), @"attempted": @(attempted)};
         } @catch (NSException *exception) {
             NSNumber *code = exception.userInfo[@"code"] ?: @(paramErr);

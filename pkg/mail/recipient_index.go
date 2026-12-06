@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"errors"
 	"fmt"
 	netmail "net/mail"
 	"strconv"
@@ -15,7 +16,7 @@ func recipientIndexNeedsEvidence(state string) bool {
 
 // enrichRecipientIndexEvidence adds positive observations only. Indexed To/Cc
 // rows cannot certify that an address, field, or later repetition is absent.
-// All queries finish before any caller-owned evidence is changed.
+// Each scope is independent, so an unreadable scope leaves earlier evidence intact.
 func (c *Client) enrichRecipientIndexEvidence(account, mailbox string, messages []Message) error {
 	type scope struct{ account, mailbox string }
 	type group struct {
@@ -60,10 +61,12 @@ func (c *Client) enrichRecipientIndexEvidence(account, mailbox string, messages 
 	}
 	parser := &netmail.AddressParser{WordDecoder: headerWordDecoder()}
 	observed := make(map[int][2][]string)
+	var scopeErrs []error
 	for _, g := range groups {
 		_, membership, err := c.resolveLocalMessageScope(g.scope.account, g.scope.mailbox)
 		if err != nil {
-			return err
+			scopeErrs = append(scopeErrs, err)
+			continue
 		}
 		if membership == "" {
 			continue
@@ -80,7 +83,8 @@ func (c *Client) enrichRecipientIndexEvidence(account, mailbox string, messages 
 			" order by r.message,r.type,r.position;"
 		var rows []indexedRecipient
 		if err := c.runEnvelopeIndexQuery(query, &rows); err != nil {
-			return err
+			scopeErrs = append(scopeErrs, err)
+			continue
 		}
 		for _, row := range rows {
 			if row.Type == nil || (*row.Type != 0 && *row.Type != 1) || row.Position == nil || *row.Position < 0 || row.Address == nil {
@@ -113,5 +117,5 @@ func (c *Client) enrichRecipientIndexEvidence(account, mailbox string, messages 
 			recipientFieldFailure(field, "index", fmt.Errorf("%s", detail))
 		}
 	}
-	return nil
+	return errors.Join(scopeErrs...)
 }

@@ -38,8 +38,8 @@ func (a *application) buildSearchCommands() {
 		Long: `Search messages. Every term must match somewhere in the subject, sender,
 or Mail's indexed summary. Without --mailbox the search covers every
 mailbox with messages or an unknown count, plus Inbox, of each enabled
-account (or of the one named with
---account); with --mailbox it is limited to that mailbox.
+account (or of the one named with --account). With --mailbox it is limited
+to that mailbox.
 
 With --recipient, query is optional. Match one exact parsed To, Cc, or Bcc
 address; recipient headers are included and the read always uses the live index.
@@ -48,7 +48,7 @@ The query, sender, and since filters further narrow recipient matches.`,
 			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
 				return err
 			}
-			recipient, err := normalizeRecipientFilter(searchRecipient, cmd)
+			recipient, err := validateRecipientFilter(searchRecipient, cmd)
 			if err != nil {
 				return err
 			}
@@ -61,10 +61,7 @@ The query, sender, and since filters further narrow recipient matches.`,
 			annotationAgentNotes: "Fails closed with exit 5 when any mailbox could not be completely searched; add --allow-partial to accept incomplete results, which then arrive as {messages, complete, searchedMailboxes, failedMailboxes}. Needs Envelope Index access (Full Disk Access) for cross-mailbox queries.",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			recipient, err := normalizeRecipientFilter(searchRecipient, cmd)
-			if err != nil {
-				return err
-			}
+			recipient := strings.TrimSpace(searchRecipient)
 			account := a.resolved.Account.Value
 			mailbox := ""
 			if a.mailboxExplicit() {

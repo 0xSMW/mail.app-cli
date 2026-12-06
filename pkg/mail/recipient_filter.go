@@ -2,6 +2,7 @@ package mail
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	netmail "net/mail"
 	"net/url"
@@ -101,7 +102,39 @@ func (c *Client) RecipientMessages(req RecipientQueryRequest) (SearchResult, err
 	}
 	ctx, cancel := context.WithTimeout(c.Context(), recipientQueryBudget)
 	defer cancel()
-	client := c.WithContext(ctx)
+	return c.WithContext(ctx).recipientMessages(req, nil), nil
+}
+
+type recipientQueryPhysicalScope struct {
+	id        int
+	url       string
+	ambiguous bool
+}
+
+type recipientQueryPhysicalScopesKey struct{}
+
+// The map belongs to one query. It keeps index-based header and content reads
+// bound to the same discovered row as candidate traversal.
+type recipientQueryPhysicalScopes map[SearchMailbox]recipientQueryPhysicalScope
+
+func recipientQueryPhysicalMailbox(ctx context.Context, account, mailbox string) bool {
+	scopes, active := ctx.Value(recipientQueryPhysicalScopesKey{}).(recipientQueryPhysicalScopes)
+	if !active {
+		return false
+	}
+	_, physical := scopes[SearchMailbox{Account: account, Mailbox: mailbox}]
+	return physical || !isArchiveAlias(mailbox)
+}
+
+func (c *Client) withRecipientQueryPhysicalScopes(physical recipientQueryPhysicalScopes) *Client {
+	if physical == nil {
+		physical = recipientQueryPhysicalScopes{}
+	}
+	return c.WithContext(context.WithValue(c.Context(), recipientQueryPhysicalScopesKey{}, physical))
+}
+
+func (c *Client) recipientMessages(req RecipientQueryRequest, physical recipientQueryPhysicalScopes) SearchResult {
+	client := c.withRecipientQueryPhysicalScopes(physical)
 	result := collectRecipientMessages(req, func(scope SearchMailbox, after *ScanPosition) (scanPage, error) {
 		if err := client.Done(); err != nil {
 			return scanPage{}, err
@@ -111,7 +144,7 @@ func (c *Client) RecipientMessages(req RecipientQueryRequest) (SearchResult, err
 			return scanPage{}, err
 		}
 		if !ok {
-			return scanPage{}, fmt.Errorf("exact recipient filtering requires Mail Envelope Index access for %s/%s", scope.Account, scope.Mailbox)
+			return scanPage{}, fmt.Errorf("mailbox unavailable in Mail Envelope Index: %s/%s", scope.Account, scope.Mailbox)
 		}
 		// Discovered scopes retain their full physical path. Carry it into the
 		// candidate envelope as well as the subsequent scoped header reads.
@@ -123,45 +156,66 @@ func (c *Client) RecipientMessages(req RecipientQueryRequest) (SearchResult, err
 		// Preserve the original Last/Remaining boundary even if metadata filters
 		// remove every candidate on this page.
 		page.Messages = FilterBySender(page.Messages, req.Sender, req.SenderDomain)
-		page.Messages = client.enrichMessagesWithRecipients(scope.Account, scope.Mailbox, page.Messages, req.Recipient)
+		enriched, failures := client.enrichMessagesWithRecipientFailures(scope.Account, scope.Mailbox, page.Messages, req.Recipient)
+		page.Messages = enriched
+		if client.Done() == nil && recipientQueryPhysicalMailbox(client.Context(), scope.Account, scope.Mailbox) {
+			// A disappearing physical row cannot establish an empty page or
+			// authorize headers re-read from a newly substituted mailbox.
+			if _, _, err := client.resolveIndexMailbox(scope.Account, scope.Mailbox); err != nil {
+				return scanPage{}, err
+			}
+		}
+		for _, message := range page.Messages {
+			if err := failures[message.ID]; err != nil {
+				return page, err
+			}
+		}
+		if err := client.Done(); err != nil && page.Remaining > 0 {
+			return page, err
+		}
 		return page, nil
 	})
 	if req.WithContent && len(result.Messages) > 0 {
 		result.Messages = client.enrichMessagesWithContent("", "", result.Messages)
 	}
-	return result, nil
+	return result
 }
 
 func collectRecipientMessages(req RecipientQueryRequest, read func(SearchMailbox, *ScanPosition) (scanPage, error)) SearchResult {
 	result := SearchResult{Messages: []Message{}, Complete: true, SearchedMailboxes: []SearchMailbox{}, FailedMailboxes: []SearchMailboxFailure{}}
-	indices := map[string]int{}
+	type identity struct{ account, id string }
+	type coverage struct {
+		scope     SearchMailbox
+		unknown   map[identity]recipientQueryOrder
+		inspected int
+		err       error
+		unseen    bool
+		last      *ScanPosition
+	}
+	var observed []coverage
+	indices := map[identity]int{}
+	knownRecipients := map[identity]bool{}
+	keep := req.Offset + req.Limit
 	for _, scope := range uniqueScanScopes(req.Scopes) {
 		result.SearchedMailboxes = append(result.SearchedMailboxes, scope)
 		var after *ScanPosition
-		scopeMatches := map[string]bool{}
-		inspected := 0
-		fail := func(err error, unknown int) {
-			result.Complete = false
-			result.FailedMailboxes = append(result.FailedMailboxes, SearchMailboxFailure{Account: scope.Account, Mailbox: scope.Mailbox, Error: err.Error(), ReadFailures: unknown, ScannedMessages: inspected})
-		}
+		scopeMatches := map[identity]bool{}
+		state := coverage{scope: scope, unknown: make(map[identity]recipientQueryOrder)}
 		for {
 			page, err := read(scope, after)
-			if err != nil {
-				fail(err, 0)
-				break
-			}
-			inspected += len(page.Messages)
-			unknown := 0
+			state.inspected += len(page.Messages)
 			for _, message := range page.Messages {
+				message.Account, message.Mailbox = scope.Account, scope.Mailbox
+				key := identity{scope.Account, message.ID}
 				matched, known := MatchRecipient(message, req.Recipient)
-				if !known {
-					unknown++
+				if known {
+					knownRecipients[key] = true
+				} else if req.Limit == 0 || len(scopeMatches) < keep {
+					state.unknown[key] = recipientMessageOrder(message)
 				}
 				if !matched {
 					continue
 				}
-				message.Account, message.Mailbox = scope.Account, scope.Mailbox
-				key := scope.Account + "\x00" + message.ID
 				scopeMatches[key] = true
 				if index, ok := indices[key]; ok {
 					mergeRecipientEvidence(&result.Messages[index], message)
@@ -170,44 +224,60 @@ func collectRecipientMessages(req RecipientQueryRequest, read func(SearchMailbox
 					result.Messages = append(result.Messages, message)
 				}
 			}
-			if unknown > 0 {
-				fail(fmt.Errorf("recipient match unavailable for %d candidate messages; retry this mailbox", unknown), unknown)
+			if err != nil {
+				state.err = err
+				state.unseen = (req.Limit == 0 || len(scopeMatches) < keep) && (page.Last == nil || page.Remaining > 0)
+				state.last = page.Last
+				if state.last == nil {
+					state.last = after
+				}
 				break
 			}
 			// The top offset+limit matches from each mailbox suffice for the global
 			// slice, even when the same identity belongs to several mailbox labels.
-			if page.Remaining == 0 || req.Limit > 0 && len(scopeMatches) >= req.Offset+req.Limit {
+			if page.Remaining == 0 || req.Limit > 0 && len(scopeMatches) >= keep {
 				break
 			}
 			if page.Last == nil || after != nil && (page.Last.ReceivedUnix > after.ReceivedUnix || page.Last.ReceivedUnix == after.ReceivedUnix && page.Last.ID >= after.ID) {
-				fail(fmt.Errorf("recipient candidate traversal did not advance"), 0)
+				state.err = fmt.Errorf("recipient candidate traversal did not advance")
+				state.unseen, state.last = true, after
 				break
 			}
 			position := *page.Last
 			after = &position
 		}
+		observed = append(observed, state)
 	}
 	sort.SliceStable(result.Messages, func(i, j int) bool {
-		left, right := result.Messages[i], result.Messages[j]
-		leftDate, rightDate := left.DateReceived, right.DateReceived
-		// Missing index dates share the same zero receipt-time boundary as
-		// epoch dates; retain the raw query's ID tie order for that case.
-		if leftDate == "" {
-			leftDate = "1970-01-01T00:00:00Z"
-		}
-		if rightDate == "" {
-			rightDate = "1970-01-01T00:00:00Z"
-		}
-		if leftDate != rightDate {
-			return leftDate > rightDate
-		}
-		if left.Account != right.Account {
-			return left.Account < right.Account
-		}
-		leftID, _ := strconv.ParseInt(left.ID, 10, 64)
-		rightID, _ := strconv.ParseInt(right.ID, 10, 64)
-		return leftID > rightID
+		return recipientMessageOrder(result.Messages[i]).before(recipientMessageOrder(result.Messages[j]))
 	})
+	var cutoff *recipientQueryOrder
+	if req.Limit > 0 && len(result.Messages) >= keep {
+		order := recipientMessageOrder(result.Messages[keep-1])
+		cutoff = &order
+	}
+	for _, state := range observed {
+		unknown := 0
+		for key, order := range state.unknown {
+			if !knownRecipients[key] && (cutoff == nil || order.before(*cutoff)) {
+				unknown++
+			}
+		}
+		unseen := state.unseen
+		if unseen && cutoff != nil && state.last != nil {
+			last := recipientQueryOrder{date: time.Unix(state.last.ReceivedUnix, 0).UTC().Format(time.RFC3339), account: state.scope.Account, id: state.last.ID}
+			unseen = last.before(*cutoff)
+		}
+		if unknown == 0 && !unseen {
+			continue
+		}
+		detail := fmt.Sprintf("recipient match unavailable for %d candidate messages; retry this mailbox", unknown)
+		if state.err != nil {
+			detail = recipientQueryFailure(state.err).Error()
+		}
+		result.Complete = false
+		result.FailedMailboxes = append(result.FailedMailboxes, SearchMailboxFailure{Account: state.scope.Account, Mailbox: state.scope.Mailbox, Error: detail, ReadFailures: unknown, ScannedMessages: state.inspected})
+	}
 	if req.Offset >= len(result.Messages) {
 		result.Messages = []Message{}
 	} else {
@@ -219,28 +289,57 @@ func collectRecipientMessages(req RecipientQueryRequest, read func(SearchMailbox
 	return result
 }
 
-// discoverRecipientScopes reads every required account independently from the
-// index. General mailbox discovery can suppress one account's errors after a
-// different account succeeds, which cannot establish exact-filter coverage.
-func (c *Client) discoverRecipientScopes(accountName, kind string) ([]SearchMailbox, []SearchMailboxFailure, error) {
+type recipientQueryOrder struct {
+	date, account string
+	id            int64
+}
+
+func recipientMessageOrder(message Message) recipientQueryOrder {
+	date := message.DateReceived
+	if date == "" {
+		// Keep the index's zero receipt-time and ID order for missing dates.
+		date = "1970-01-01T00:00:00Z"
+	}
+	id, _ := strconv.ParseInt(message.ID, 10, 64)
+	return recipientQueryOrder{date, message.Account, id}
+}
+
+func (left recipientQueryOrder) before(right recipientQueryOrder) bool {
+	if left.date != right.date {
+		return left.date > right.date
+	}
+	if left.account != right.account {
+		return left.account < right.account
+	}
+	return left.id > right.id
+}
+
+type recipientScopeDiscovery struct {
+	scopes   []SearchMailbox
+	physical recipientQueryPhysicalScopes
+	failures []SearchMailboxFailure
+}
+
+// discoverRecipientScopes reads each account independently. A complete result
+// needs to account for every selected account's inventory.
+func (c *Client) discoverRecipientScopes(accountName, kind string) (recipientScopeDiscovery, error) {
 	var accounts []Account
 	if accountName != "" {
 		account, err := c.accountByName(accountName)
 		if err != nil {
-			return nil, nil, err
+			return recipientScopeDiscovery{}, recipientQueryFailure(err)
 		}
 		accounts = []Account{*account}
 	} else {
 		var err error
 		accounts, err = c.GetAccountsJSON()
 		if err != nil {
-			return nil, nil, err
+			return recipientScopeDiscovery{}, recipientQueryFailure(err)
 		}
 	}
-	scopes := []SearchMailbox{}
-	failures := []SearchMailboxFailure{}
+	discovery := recipientScopeDiscovery{physical: make(recipientQueryPhysicalScopes)}
 	for _, account := range accounts {
-		if accountName == "" && kind == "" && !account.Enabled {
+		if accountName == "" && !account.Enabled {
 			continue
 		}
 		mailboxes, ok, err := c.recipientDiscoveryMailboxes(account)
@@ -250,12 +349,12 @@ func (c *Client) discoverRecipientScopes(accountName, kind string) ([]SearchMail
 		if err != nil || !ok {
 			detail := "exact recipient filtering requires a readable mailbox inventory in Mail Envelope Index"
 			if err != nil {
-				detail = err.Error()
+				detail = recipientQueryFailure(err).Error()
 			}
-			failures = append(failures, SearchMailboxFailure{Account: account.Name, Mailbox: "(mailbox discovery)", Error: detail})
+			discovery.failures = append(discovery.failures, SearchMailboxFailure{Account: account.Name, Mailbox: "(mailbox discovery)", Error: detail})
 			continue
 		}
-		rootInbox, nestedInbox := false, false
+		rootInbox := false
 		for _, mailbox := range mailboxes {
 			leaf := mailboxLeafFromURL(mailbox.URL)
 			if kind == "" && mailbox.TotalCount == 0 && !strings.EqualFold(leaf, "INBOX") || kind != "" && !isSpecialMailboxName(kind, leaf) {
@@ -266,47 +365,38 @@ func (c *Client) discoverRecipientScopes(accountName, kind string) ([]SearchMail
 			_, authority, hasScheme := strings.Cut(mailbox.URL, "://")
 			path, hasAccount := strings.CutPrefix(authority, account.ID+"/")
 			name, err := url.PathUnescape(path)
-			if !hasScheme || !hasAccount || err != nil || name == "" {
-				failures = append(failures, SearchMailboxFailure{Account: account.Name, Mailbox: "(mailbox discovery)", Error: "unreadable physical mailbox path in Mail Envelope Index"})
+			if !hasScheme || !hasAccount || err != nil || name == "" || strings.Count(name, "/") != strings.Count(path, "/") {
+				discovery.failures = append(discovery.failures, SearchMailboxFailure{Account: account.Name, Mailbox: "(mailbox discovery)", Error: "unreadable physical mailbox path in Mail Envelope Index"})
 				continue
 			}
 			if strings.EqualFold(name, "INBOX") {
 				rootInbox = true
-			} else if strings.EqualFold(leaf, "INBOX") {
-				nestedInbox = true
+				name = "INBOX"
 			}
-			// Existing explicit aliases can resolve a literal Archive to Gmail
-			// All Mail. Do not let that alias silently replace a discovered row.
-			resolved, found, err := c.resolveIndexMailbox(account.Name, name)
-			if err != nil || !found || resolved.ID != mailbox.ID || resolved.URL != mailbox.URL {
-				detail := "physical mailbox path cannot be resolved without aliasing or ambiguity"
-				if err != nil {
-					detail = err.Error()
-				}
-				failures = append(failures, SearchMailboxFailure{Account: account.Name, Mailbox: name, Error: detail})
+			scope := SearchMailbox{Account: account.Name, Mailbox: name}
+			if previous, exists := discovery.physical[scope]; exists {
+				previous.ambiguous = true
+				discovery.physical[scope] = previous
 				continue
 			}
-			scopes = append(scopes, SearchMailbox{Account: account.Name, Mailbox: name})
+			discovery.physical[scope] = recipientQueryPhysicalScope{id: mailbox.ID, url: mailbox.URL}
+			discovery.scopes = append(discovery.scopes, scope)
 		}
 		if kind == "" && !rootInbox {
 			// Search always covers the account's root Inbox, even when it is
 			// missing from the inventory. Keep the scope so its read fails
-			// explicitly. A nested Inbox must not satisfy the root requirement
-			// through the legacy resolver's leaf-name fallback.
-			scopes = append(scopes, SearchMailbox{Account: account.Name, Mailbox: "INBOX"})
-			if nestedInbox {
-				failures = append(failures, SearchMailboxFailure{Account: account.Name, Mailbox: "INBOX", Error: "required root INBOX is missing from the Mail Envelope Index inventory"})
-			}
+			// explicitly when the account has only nested mailboxes named INBOX.
+			discovery.scopes = append(discovery.scopes, SearchMailbox{Account: account.Name, Mailbox: "INBOX"})
 		}
 	}
-	return uniqueScanScopes(scopes), failures, nil
+	return discovery, nil
 }
 
 // Keep physical URLs for this inventory; the general mailbox API exposes leaf
 // names and therefore cannot establish that every distinct mailbox was covered.
 func (c *Client) recipientDiscoveryMailboxes(account Account) ([]indexMailbox, bool, error) {
 	var rows []indexMailbox
-	query := "select ROWID as ID, url as URL, total_count as TotalCount, unread_count as UnreadCount from mailboxes where " + indexAccountMailboxCondition(account.ID) + " order by url;"
+	query := "select ROWID as ID, url as URL, coalesce(total_count, -1) as TotalCount from mailboxes where " + indexAccountMailboxCondition(account.ID) + " order by url;"
 	if err := c.runEnvelopeIndexQuery(query, &rows); err != nil {
 		return nil, false, err
 	}
@@ -319,6 +409,13 @@ func recipientDiscoveryFailures(result SearchResult, failures []SearchMailboxFai
 		result.FailedMailboxes = append(failures, result.FailedMailboxes...)
 	}
 	return result
+}
+
+func recipientQueryFailure(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w. Try a paginated recipient scan with `messages scan --recipient` and a smaller `--limit`. Use `--checkpoint` to resume", err)
+	}
+	return err
 }
 
 // SearchRecipientMessages selects the same search mailbox categories as text
@@ -335,25 +432,33 @@ func (c *Client) SearchRecipientMessages(account, mailbox string, req RecipientQ
 	ctx, cancel := context.WithTimeout(c.Context(), recipientQueryBudget)
 	defer cancel()
 	client := c.WithContext(ctx)
-	var failures []SearchMailboxFailure
+	var discovery recipientScopeDiscovery
 	if mailbox != "" {
 		if strings.TrimSpace(account) == "" {
 			return SearchResult{}, fmt.Errorf("--mailbox requires --account")
 		}
 		req.Scopes = []SearchMailbox{{Account: account, Mailbox: mailbox}}
 	} else {
-		req.Scopes, failures, err = client.discoverRecipientScopes(account, "")
+		discovery, err = client.discoverRecipientScopes(account, "")
 		if err != nil {
 			return SearchResult{}, err
 		}
+		req.Scopes = discovery.scopes
 	}
-	result, err := client.RecipientMessages(req)
-	return recipientDiscoveryFailures(result, failures), err
+	result := client.recipientMessages(req, discovery.physical)
+	return recipientDiscoveryFailures(result, discovery.failures), nil
 }
 
 // UnifiedRecipientMessages retains existing enabled-account and special
 // mailbox selection rules, with filtering before the global limit.
 func (c *Client) UnifiedRecipientMessages(kind string, req RecipientQueryRequest) (SearchResult, error) {
+	return c.UnifiedRecipientMessagesForAccount("", kind, req)
+}
+
+// UnifiedRecipientMessagesForAccount searches an account's root Inbox or its
+// physical mailboxes for the requested special view. An empty account uses all
+// enabled accounts.
+func (c *Client) UnifiedRecipientMessagesForAccount(account, kind string, req RecipientQueryRequest) (SearchResult, error) {
 	validated, err := normalizeRecipientQuery(req)
 	if err != nil {
 		return SearchResult{}, err
@@ -363,27 +468,32 @@ func (c *Client) UnifiedRecipientMessages(kind string, req RecipientQueryRequest
 	defer cancel()
 	client := c.WithContext(ctx)
 	req.Scopes = nil
-	var failures []SearchMailboxFailure
+	var discovery recipientScopeDiscovery
 	switch kind {
 	case "inbox", "unread", "flagged":
-		accounts, err := client.GetAccountsJSON()
-		if err != nil {
-			return SearchResult{}, err
-		}
-		for _, account := range accounts {
-			if account.Enabled {
-				req.Scopes = append(req.Scopes, SearchMailbox{Account: account.Name, Mailbox: "INBOX"})
+		if account != "" {
+			req.Scopes = []SearchMailbox{{Account: account, Mailbox: "INBOX"}}
+		} else {
+			accounts, err := client.GetAccountsJSON()
+			if err != nil {
+				return SearchResult{}, recipientQueryFailure(err)
+			}
+			for _, account := range accounts {
+				if account.Enabled {
+					req.Scopes = append(req.Scopes, SearchMailbox{Account: account.Name, Mailbox: "INBOX"})
+				}
 			}
 		}
 		req.Unread, req.Flagged = kind == "unread", kind == "flagged"
 	case "sent", "drafts", "trash", "junk":
-		req.Scopes, failures, err = client.discoverRecipientScopes("", kind)
+		discovery, err = client.discoverRecipientScopes(account, kind)
 		if err != nil {
 			return SearchResult{}, err
 		}
+		req.Scopes = discovery.scopes
 	default:
 		return SearchResult{}, fmt.Errorf("unknown unified mailbox type: %s", kind)
 	}
-	result, err := client.RecipientMessages(req)
-	return recipientDiscoveryFailures(result, failures), err
+	result := client.recipientMessages(req, discovery.physical)
+	return recipientDiscoveryFailures(result, discovery.failures), nil
 }

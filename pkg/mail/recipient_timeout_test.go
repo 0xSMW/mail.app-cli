@@ -121,7 +121,13 @@ func TestRecipientBatchTimeoutDistinguishesActiveAndUnattemptedRows(t *testing.T
 		return nil
 	}
 	c := fixtureClient(t, f)
-	got := c.EnrichMessagesWithRecipients("Personal", "INBOX", []Message{{ID: "42"}, {ID: "43"}})
+	got, failures := c.enrichMessagesWithRecipientFailures("Personal", "INBOX", []Message{{ID: "42"}, {ID: "43"}}, "needle@example.com")
+	for _, id := range []string{"42", "43"} {
+		var timeout *AutomationTimeoutError
+		if !errors.As(failures[id], &timeout) || timeout.Trace.Pending != "recipient_headers" {
+			t.Fatalf("row %s did not retain typed timeout: %v", id, failures[id])
+		}
+	}
 	for _, field := range recipientFields(&got[0]) {
 		if !strings.Contains(field.status.Error, "during recipient_headers") || strings.Contains(field.status.Error, "not attempted") {
 			t.Fatalf("active row lost timeout phase: %+v", *field.status)
@@ -133,6 +139,75 @@ func TestRecipientBatchTimeoutDistinguishesActiveAndUnattemptedRows(t *testing.T
 		}
 	}
 	assertRecipientReadEvents(t, f)
+}
+
+func TestRecipientFilterSkipsKnownMatchesAndNonmatchesWithMissingDeliveryEvidence(t *testing.T) {
+	c, root, events := localReadFixture(t)
+	owner := filepath.Join(root, "ABC", "[Gmail].mbox", "All Mail.mbox", "UUID", "Data", "Messages")
+	writeEMLX(t, filepath.Join(owner, "101.emlx"), "To: requested@example.com\nDelivered-To: invalid address\n\nbody")
+	writeEMLX(t, filepath.Join(owner, "103.partial.emlx"), "To: different@example.com\nX-Original-To: invalid address\n\nbody")
+	got, failures := c.enrichMessagesWithRecipientFailures("Work", "INBOX", []Message{{ID: "101"}, {ID: "103"}}, "requested@example.com")
+	if events.Load() != 0 || len(failures) != 0 {
+		t.Fatalf("known To/Cc/Bcc match outcomes triggered Mail fallback: attempts=%d failures=%v", events.Load(), failures)
+	}
+	for row, message := range got {
+		if matched, known := MatchRecipient(message, "requested@example.com"); !known || matched != (row == 0) || message.RecipientStatus.complete() {
+			t.Fatalf("row %d has incorrect recipient evidence: %+v", row, message)
+		}
+	}
+}
+
+func TestRecipientNativeAppliesReplyLimitAndKeepsTypedFallback(t *testing.T) {
+	f := newNativeReadFixture()
+	f.properties["mssg:42"]["alhe"] = ae.String(strings.Repeat("é", maxRecipientHeaderBytes/2+1))
+	c := fixtureClient(t, f)
+	got := c.EnrichMessagesWithRecipients("Personal", "INBOX", []Message{{ID: "42"}})[0]
+	if got.RecipientStatus.To.State != "available" || got.RecipientStatus.To.Source != "mail" || !strings.Contains(got.RecipientStatus.DeliveredTo.Error, "headers exceed") {
+		t.Fatalf("oversized native header contaminated typed fallback: %+v", got)
+	}
+	bounded := 0
+	for _, event := range f.events {
+		object := event.Params["----"]
+		if object.Fields["seld"].Code == "alhe" || object.Fields["seld"].Code == "radd" {
+			if event.MaxReplyBytes <= 0 {
+				t.Fatalf("unbounded native recipient evidence request: %+v", event)
+			}
+			bounded++
+		}
+	}
+	if bounded != 4 {
+		t.Fatalf("header and typed recipient requests=%d, want four", bounded)
+	}
+}
+
+func TestRecipientNativePhysicalInboxUsesLocalizedAccountInbox(t *testing.T) {
+	for _, sameAccount := range []bool{true, false} {
+		t.Run(strconv.FormatBool(sameAccount), func(t *testing.T) {
+			f := newNativeReadFixture()
+			f.properties["app"]["inmb"] = fixtureRef("mbxp", "unified")
+			f.boxes["mbxp:unified"] = []ae.Value{fixtureRef("mbxp", "inbox")}
+			f.properties["mbxp:inbox"]["pnam"] = ae.String("Courrier entrant")
+			if !sameAccount {
+				f.properties["mbxp:inbox"]["mact"] = fixtureRef("mact", "foreign")
+				f.properties["mact:foreign"] = map[string]ae.Value{"ID  ": ae.String("FOREIGN")}
+			}
+			c := fixtureClient(t, f)
+			scope := SearchMailbox{Account: "Personal", Mailbox: "INBOX"}
+			c = c.WithContext(context.WithValue(c.Context(), recipientQueryPhysicalScopesKey{}, recipientQueryPhysicalScopes{scope: {}}))
+			m := Message{ID: "42"}
+			err := c.withNativeAutomation(time.Second, func(n *nativeMail) error {
+				return n.readMessageRecipients(scope.Account, scope.Mailbox, &m)
+			})
+			if (err == nil) != sameAccount || m.RecipientStatus.complete() != sameAccount {
+				t.Fatalf("localized account Inbox result %+v, %v; sameAccount=%v", m.RecipientStatus, err, sameAccount)
+			}
+			for _, event := range f.events {
+				if !sameAccount && event.Params["----"].Fields["seld"].Code == "alhe" {
+					t.Fatalf("foreign account Inbox exposed headers: %+v", event)
+				}
+			}
+		})
+	}
 }
 
 func TestRecipientTimeoutRetainsEarlierPartialAndUnavailableErrors(t *testing.T) {

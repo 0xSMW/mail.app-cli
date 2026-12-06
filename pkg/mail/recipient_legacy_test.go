@@ -1,11 +1,13 @@
 package mail
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -143,29 +145,166 @@ const scenario=process.env.RECIPIENT_SCENARIO;
 const values={id:42,subject:'Fixture subject',sender:'Sender <sender@example.com>',dateReceived:new Date('2026-01-02T03:04:05Z'),dateSent:new Date('2026-01-01T03:04:05Z'),readStatus:false,flaggedStatus:true,messageSize:123,deletedStatus:false,messageId:'<fixture@example.com>'};
 const msg={};
 for(const [key,value] of Object.entries(values)) msg[key]=()=>{calls.push(key);return value};
-msg.allHeaders=()=>{calls.push('allHeaders');if(scenario.startsWith('systemic ')){const e=new Error('systemic fixture error');e.errorNumber=Number(scenario.split(' ')[1]);throw e;}if(scenario==='getter error')return '';if(scenario==='partial typed'){const e=new Error('optional headers absent');e.errorNumber=-1728;throw e;}return 'To: header-to@example.com\r\nCc: '+(scenario==='malformed cc'?'broken <':'header-cc@example.com')+'\r\nDelivered-To: delivered@example.com\r\n'};
+msg.allHeaders=()=>{calls.push('allHeaders');if(scenario.startsWith('systemic ')){const e=new Error('systemic fixture error');e.errorNumber=Number(scenario.split(' ')[1]);throw e;}if(scenario==='getter error')return '';if(scenario==='partial typed'){const e=new Error('optional headers absent');e.errorNumber=-1728;throw e;}if(scenario==='oversized headers')return 'X-Filler: '+'é'.repeat(150000)+'\r\n';return 'To: header-to@example.com\r\nCc: '+(scenario==='malformed cc'?'broken <':'header-cc@example.com')+'\r\nDelivered-To: delivered@example.com\r\n'};
 for(const [key,address] of [['toRecipients','typed-to@example.com'],['ccRecipients','typed-cc@example.com'],['bccRecipients','typed-bcc@example.com']]) msg[key]=()=>{calls.push(key);if(key==='ccRecipients'&&scenario.startsWith('partial ')){const e=new Error('later Cc timeout');e.errorNumber=-1712;throw e;}if(key==='ccRecipients'&&scenario==='getter error') {const e=new Error('fixture Cc unreadable');e.errorNumber=-1728;throw e;}return [{address:()=>address}]};
 for(const key of ['content','source','properties','delete','move','save','send']) msg[key]=()=>{calls.push('FORBIDDEN '+key);throw new Error('forbidden '+key)};
+if(scenario==='nested content') msg.content=()=>{calls.push('content');return 'Nested body';};
 const messages=()=>[msg];
 messages.byId=()=>msg; // Mail's by-ID resolution may escape a container.
 messages.whose=filter=>()=>{calls.push('membership '+filter.id._equals);return filter.id._equals===42?[msg]:[]};
-const mbox={name:()=> 'INBOX',messages};
 const emptyMessages=()=>[]; emptyMessages.whose=()=>()=>[];emptyMessages.byId=()=>msg;
-const archive={name:()=> 'Archive',messages:emptyMessages};
-const boxes=()=>[mbox,archive];boxes.byName=name=>name==='INBOX'?mbox:archive;
-const acc={name:()=> 'Work',inbox:()=>mbox,mailboxes:boxes};
-const Application=()=>({accounts:{byName:name=>{if(name!=='Work'){const e=new Error('account missing');e.errorNumber=-1728;throw e;}return acc;}}});
+function mailboxCollection(boxes) {
+ const list=()=>boxes;
+ if(scenario==='bulk nested') {
+  list.name=()=>boxes.map(box=>box.name());
+  list.mailboxes={name:()=>boxes.map(box=>box.mailboxes().map(child=>child.name()))};
+  return new Proxy(list,{get:(target,key)=>Reflect.has(target,key)?Reflect.get(target,key):boxes[key]});
+ }
+ return list;
+}
+function box(name, entries, parent, children = []) {
+ return {name:()=>name,messages:entries,container:()=>parent,mailboxes:mailboxCollection(children),account:()=>acc};
+}
+const mbox=box(scenario.startsWith('localized inbox')?'Courrier entrant':'INBOX', messages, null);
+const archive=box('Archive', emptyMessages, null);
+const clientChildren=[];
+const clients=box('Clients',emptyMessages,null,clientChildren);
+clientChildren.push(box('Projects', messages, clients));
+const internalChildren=[];
+const internal=box('Internal',emptyMessages,null,internalChildren);
+internalChildren.push(box('Projects', emptyMessages, internal));
+const boxes=[mbox, archive, clients, internal];
+const gmailChildren=[];
+const gmail=box('[Gmail]',emptyMessages,null,gmailChildren);
+gmailChildren.push(box('All Mail', messages, gmail));
+if(scenario==='archive alias') boxes.push(gmail);
+if(scenario==='flat nested') boxes.push(box('Clients/Flat', messages, null));
+if(scenario==='ambiguous path') boxes.push(box('Clients/Projects', messages, null));
+const acc={name:()=> 'Work',id:()=> 'ABC',inbox:()=>mbox,mailboxes:mailboxCollection(boxes)};
+if(scenario==='foreign inbox') mbox.account=()=>({id:()=> 'OTHER'});
+if(scenario==='nested inbox alias') acc.inbox=()=>internalChildren[0];
+if(scenario==='localized inbox via application') delete acc.inbox;
+const accountCollection=()=>[];
+accountCollection.whose=filter=>()=>filter.name!=='Work'?[]:scenario==='ambiguous account'?[acc,acc]:[acc];
+const Application=()=>({accounts:accountCollection,inbox:()=>box('Combined Inbox',emptyMessages,null,[mbox])});
 const ObjC={import:()=>{}};
 try {
+ if(scenario.startsWith('overflow ')) {
+  process[scenario.split(' ')[1]].write(Buffer.alloc((8<<20)+4096, 88));
+  process.exitCode=0;
+ } else {
  const script=process.argv[process.argv.length-1];
  const result=eval(script);
+ calls.push('reply bytes '+Buffer.byteLength(String(result)));
  fs.appendFileSync(process.env.RECIPIENT_CALLS,JSON.stringify(calls)+'\n');
  process.stdout.write(String(result));
+ }
 } catch(e) {
  fs.appendFileSync(process.env.RECIPIENT_CALLS,JSON.stringify(calls)+'\n');
  process.stderr.write(String(e));process.exitCode=1;
 }
 `
+
+func TestRecipientLegacyRequiresUniqueFullMailboxScope(t *testing.T) {
+	for _, tt := range []struct {
+		scenario, mailbox string
+		available         bool
+	}{
+		{"normal", "Clients/Projects", true},
+		{"bulk nested", "Clients/Projects", true},
+		{"flat nested", "Clients/Flat", true},
+		{"ambiguous path", "Clients/Projects", false},
+		{"normal", "Internal/Projects", false},
+		{"normal", "Unknown/Projects", false},
+		{"normal", "Projects", false},
+		{"archive alias", "Archive", true},
+		{"localized inbox", "INBOX", true},
+		{"ambiguous account", "INBOX", false},
+	} {
+		t.Run(tt.scenario+"/"+tt.mailbox, func(t *testing.T) {
+			c, log := recipientLegacyClient(t, tt.scenario)
+			m := Message{ID: "42"}
+			err := c.readLegacyMessageRecipients("Work", tt.mailbox, &m)
+			if m.RecipientStatus.complete() != tt.available || (err == nil) != tt.available {
+				t.Fatalf("scope recipient result %+v, %v; available=%v", m.RecipientStatus, err, tt.available)
+			}
+			for _, call := range recipientLegacyCalls(t, log) {
+				if !tt.available && (call == "allHeaders" || strings.HasSuffix(call, "Recipients")) {
+					t.Fatalf("unresolved scope read %s", call)
+				}
+			}
+		})
+	}
+}
+
+func TestRecipientLegacyPinnedArchiveSelectsPhysicalMailbox(t *testing.T) {
+	c, log := recipientLegacyClient(t, "archive alias")
+	scope := SearchMailbox{Account: "Work", Mailbox: "Archive"}
+	c = c.WithContext(context.WithValue(c.Context(), recipientQueryPhysicalScopesKey{}, recipientQueryPhysicalScopes{scope: {}}))
+	m := Message{ID: "42"}
+	if err := c.readLegacyMessageRecipients(scope.Account, scope.Mailbox, &m); err == nil || m.RecipientStatus.complete() {
+		t.Fatalf("physical Archive redirected to All Mail: %+v, %v", m.RecipientStatus, err)
+	}
+	for _, call := range recipientLegacyCalls(t, log) {
+		if call == "allHeaders" || strings.HasSuffix(call, "Recipients") {
+			t.Fatalf("physical Archive read sibling evidence: %s", call)
+		}
+	}
+}
+
+func TestRecipientLegacyPinnedInboxValidatesTheAccountInboxAccessor(t *testing.T) {
+	for _, scenario := range []string{"localized inbox", "localized inbox via application", "foreign inbox", "nested inbox alias"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, log := recipientLegacyClient(t, scenario)
+			scope := SearchMailbox{Account: "Work", Mailbox: "INBOX"}
+			c = c.WithContext(context.WithValue(c.Context(), recipientQueryPhysicalScopesKey{}, recipientQueryPhysicalScopes{scope: {}}))
+			m := Message{ID: "42"}
+			err := c.readLegacyMessageRecipients(scope.Account, scope.Mailbox, &m)
+			want := scenario != "foreign inbox"
+			if (err == nil) != want || m.RecipientStatus.complete() != want {
+				t.Fatalf("inbox accessor result %+v, %v; want available=%v", m.RecipientStatus, err, want)
+			}
+			for _, call := range recipientLegacyCalls(t, log) {
+				if !want && (call == "allHeaders" || strings.HasSuffix(call, "Recipients")) {
+					t.Fatalf("foreign inbox exposed %s", call)
+				}
+			}
+		})
+	}
+}
+
+func TestRecipientLegacyRejectsOversizedHeadersBeforeJSONEncoding(t *testing.T) {
+	c, log := recipientLegacyClient(t, "oversized headers")
+	m := Message{ID: "42"}
+	if err := c.readLegacyMessageRecipients("Work", "INBOX", &m); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(m.ToRecipients, []string{"typed-to@example.com"}) || !strings.Contains(m.RecipientStatus.DeliveredTo.Error, "headers exceed") {
+		t.Fatalf("oversized headers lost typed fallback or diagnostic: %+v", m)
+	}
+	for _, call := range recipientLegacyCalls(t, log) {
+		if raw, ok := strings.CutPrefix(call, "reply bytes "); ok {
+			size, err := strconv.Atoi(raw)
+			if err != nil || size >= 1024 {
+				t.Fatalf("oversized header was serialized in a %s-byte response", raw)
+			}
+			return
+		}
+	}
+	t.Fatal("fixture did not observe a serialized response")
+}
+
+func TestRecipientLegacyBoundsBridgeOutputStreams(t *testing.T) {
+	for _, stream := range []string{"stdout", "stderr"} {
+		t.Run(stream, func(t *testing.T) {
+			c, _ := recipientLegacyClient(t, "overflow "+stream)
+			err := c.readLegacyMessageRecipients("Work", "INBOX", &Message{ID: "42"})
+			if err == nil || !strings.Contains(err.Error(), "response exceeds") || len(err.Error()) >= 200 {
+				t.Fatalf("expected bounded %s failure, got %v", stream, err)
+			}
+		})
+	}
+}
 
 func TestRecipientLegacySystemicFailureStopsRemainingRows(t *testing.T) {
 	for _, number := range []string{"-1743", "-1712", "-609"} {

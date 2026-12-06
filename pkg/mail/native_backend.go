@@ -116,13 +116,17 @@ func (n *nativeMail) event(class, id string, params map[string]appleevents.Value
 }
 
 func (n *nativeMail) eventWithTimeout(class, id string, params map[string]appleevents.Value, timeout time.Duration) (appleevents.Value, error) {
+	return n.sendEvent(appleevents.Event{Class: class, ID: id, Params: params, Timeout: timeout})
+}
+
+func (n *nativeMail) sendEvent(event appleevents.Event) (appleevents.Value, error) {
 	if err := n.ctx.Err(); err != nil {
 		return appleevents.Value{}, err
 	}
-	if class == "core" && id == "getd" && requestsNativeContent(params["----"]) {
+	if event.Class == "core" && event.ID == "getd" && requestsNativeContent(event.Params["----"]) {
 		nativeContentRequestCount.Add(1)
 	}
-	v, stats, err := n.sender(n.ctx, appleevents.Event{Class: class, ID: id, Params: params, Timeout: timeout})
+	v, stats, err := n.sender(n.ctx, event)
 	recordNativeEvent(stats)
 	return v, err
 }

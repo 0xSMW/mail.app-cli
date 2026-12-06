@@ -198,6 +198,9 @@ const DefaultVerifyBudget = 30 * time.Second
 
 // ValidateBatchOptions runs before source resolution or any mailbox changes.
 func ValidateBatchOptions(opts BatchOptions) error {
+	if opts.MaxConsecutiveFailures < 0 {
+		return fmt.Errorf("--max-consecutive-failures must be non-negative")
+	}
 	if opts.MarkReadOnSkip && (!opts.MarkReadBefore || opts.Action != "archive") {
 		return fmt.Errorf("--mark-read-on-skip requires --mark-read and archive")
 	}
@@ -334,12 +337,26 @@ func captureBatchIdentities(client *Client, opts BatchOptions, items []BatchItem
 	return nil
 }
 
+const uncertainMarkReadDetail = "uncertain mark-read phase. Check the source message's read state"
+
+type markReadReconcileError struct{ batch *BatchFailedError }
+
+func (e markReadReconcileError) Error() string {
+	return fmt.Sprintf("%s reconciliation left %s unverified. Check the source read state for the uncertain mark-read phase.", e.batch.Action, countNoun(e.batch.Unverified, "message"))
+}
+
+func (e markReadReconcileError) Unwrap() error { return e.batch }
+
+func (item BatchItem) uncertainMarkRead() bool {
+	return item.Status == "unknown" && item.UnknownPhase == "mark_read"
+}
+
 // ReconcileMutations observes a saved receipt again without replaying any
 // mutation. Unknown relocations can be reconciled when a pre-mutation stable
 // identity survived; their original application status remains unchanged.
 func ReconcileMutations(client *Client, opts BatchOptions, receipt BatchResult) (BatchResult, error) {
-	if receipt.Action != "archive" && receipt.Action != "move" {
-		return receipt, fmt.Errorf("reconciliation requires an archive or move receipt")
+	if receipt.Action != "archive" && receipt.Action != "move" && receipt.Action != "delete" {
+		return receipt, fmt.Errorf("reconciliation requires an archive, move, or delete receipt")
 	}
 	if receipt.DryRun {
 		return receipt, fmt.Errorf("cannot reconcile a dry-run receipt")
@@ -351,7 +368,12 @@ func ReconcileMutations(client *Client, opts BatchOptions, receipt BatchResult) 
 		return receipt, fmt.Errorf("reconciliation action %q does not match receipt action %q", opts.Action, receipt.Action)
 	}
 	eligible := 0
+	pendingMark := false
 	for _, item := range receipt.Items {
+		if item.uncertainMarkRead() {
+			pendingMark = true
+			continue
+		}
 		if item.Status == "skipped" && item.MarkReadOnSkip && item.MarkedRead {
 			if strings.TrimSpace(item.Account) == "" || strings.TrimSpace(item.SourceMailbox) == "" || strings.TrimSpace(item.ID) == "" {
 				return receipt, fmt.Errorf("skipped read item lacks account, mailbox or ID")
@@ -367,6 +389,9 @@ func ReconcileMutations(client *Client, opts BatchOptions, receipt BatchResult) 
 		eligible++
 	}
 	if eligible == 0 {
+		if pendingMark {
+			return receipt, fmt.Errorf("receipt contains an %s", uncertainMarkReadDetail)
+		}
 		return receipt, fmt.Errorf("receipt contains no applied or uncertain identities to reconcile")
 	}
 	opts.readOnlyVerification = true
@@ -379,7 +404,7 @@ func ReconcileMutations(client *Client, opts BatchOptions, receipt BatchResult) 
 	client = client.WithContext(ctx)
 	items := append([]BatchItem(nil), receipt.Items...)
 	for i := range items {
-		if items[i].Status == "unknown" && (opts.Action == "move" || opts.Action == "archive") && items[i].Identity.valid() {
+		if items[i].Status == "unknown" && !items[i].uncertainMarkRead() && items[i].Identity.valid() {
 			items[i].Status = "succeeded"
 		}
 		items[i].VerifyStatus, items[i].VerifyError, items[i].Observed = "", "", nil
@@ -389,7 +414,9 @@ func ReconcileMutations(client *Client, opts BatchOptions, receipt BatchResult) 
 
 	receipt.Unverified = 0
 	for i := range verified {
-		if receipt.Items[i].Status == "unknown" && verified[i].VerifyStatus == "" {
+		if receipt.Items[i].uncertainMarkRead() {
+			verified[i].VerifyStatus, verified[i].VerifyError = "mark_read_unverified", uncertainMarkReadDetail
+		} else if receipt.Items[i].Status == "unknown" && verified[i].VerifyStatus == "" {
 			verified[i].VerifyStatus, verified[i].VerifyError = "applied_destination_unverified", "unknown mutation has no stable identity for reconciliation"
 		}
 		verified[i].Status = receipt.Items[i].Status
@@ -400,7 +427,11 @@ func ReconcileMutations(client *Client, opts BatchOptions, receipt BatchResult) 
 	receipt.Items = verified
 	receipt.EndedAt = time.Now().Format(time.RFC3339Nano)
 	if receipt.Unverified > 0 {
-		return receipt, &BatchFailedError{Action: opts.Action, Unverified: receipt.Unverified, Attempted: receipt.Attempted}
+		err := &BatchFailedError{Action: opts.Action, Unverified: receipt.Unverified, Attempted: receipt.Attempted}
+		if pendingMark {
+			return receipt, markReadReconcileError{batch: err}
+		}
+		return receipt, err
 	}
 	return receipt, nil
 }

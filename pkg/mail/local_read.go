@@ -247,14 +247,15 @@ func (c *Client) messageFilePathsForMessages(accountName, mailboxName string, me
 	if err := c.runEnvelopeIndexQuery(query, &rows); err != nil {
 		return nil, err
 	}
+	var accessErr error
 	for _, row := range rows {
 		if path, err := messageFilePathForMailbox(row.ID, row.URL); err == nil {
 			paths[strconv.FormatInt(row.ID, 10)] = path
-		} else if denied := c.nativeDiskAccessError(err); denied != nil {
-			return nil, denied
+		} else if accessErr == nil {
+			accessErr = c.nativeDiskAccessError(err)
 		}
 	}
-	return paths, nil
+	return paths, accessErr
 }
 
 // enrichMessagesFromDisk limits simultaneous allocations to four bounded

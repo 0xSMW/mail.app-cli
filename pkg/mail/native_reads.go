@@ -544,16 +544,25 @@ func (c *Client) nativeMessageDetails(account, mailbox, id string, timeout time.
 func (c *Client) nativeMessageContentBatch(account, mailbox string, ids []string, timeout time.Duration) (map[string]string, error) {
 	result := make(map[string]string, len(ids))
 	err := c.withNativeAutomation(timeout, func(n *nativeMail) error {
-		acc, err := n.account(account)
-		if err != nil {
-			return err
-		}
-		box, err := n.mailbox(acc, mailbox)
-		if err != nil {
-			return err
+		var reference func(string) (appleevents.Value, error)
+		if recipientQueryPhysicalMailbox(n.ctx, account, mailbox) {
+			refs := newRecipientReferenceCache()
+			reference = func(id string) (appleevents.Value, error) {
+				return n.recipientMessageReferenceWithCache(account, mailbox, id, refs)
+			}
+		} else {
+			acc, err := n.account(account)
+			if err != nil {
+				return err
+			}
+			box, err := n.mailbox(acc, mailbox)
+			if err != nil {
+				return err
+			}
+			reference = func(id string) (appleevents.Value, error) { return n.message(box, id) }
 		}
 		for _, id := range ids {
-			ref, err := n.message(box, id)
+			ref, err := reference(id)
 			if err != nil {
 				return err
 			}

@@ -32,6 +32,14 @@ type nativeReply struct {
 }
 
 func nativeCall(ctx context.Context, input any, send bool, ticks int64) (nativeReply, error) {
+	var maxReplyBytes int
+	if event, ok := input.(Event); ok {
+		maxReplyBytes = event.MaxReplyBytes
+	}
+	return nativeCallWithReplyLimit(ctx, input, send, ticks, maxReplyBytes)
+}
+
+func nativeCallWithReplyLimit(ctx context.Context, input any, send bool, ticks int64, maxReplyBytes int) (nativeReply, error) {
 	deadline := time.Now().Add(time.Duration(ticks) * time.Second / 60)
 
 	data, err := json.Marshal(input)
@@ -55,7 +63,7 @@ func nativeCall(ctx context.Context, input any, send bool, ticks int64) (nativeR
 		}
 	}
 	var attempted C.int
-	result := C.mail_ae_call(payload, mode, C.long(ticks), &attempted)
+	result := C.mail_ae_call(payload, mode, C.long(ticks), C.long(maxReplyBytes), &attempted)
 	if result == nil {
 		return nativeReply{Attempted: attempted != 0}, errors.New("native Apple Event bridge could not allocate its response")
 	}

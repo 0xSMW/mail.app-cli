@@ -163,17 +163,20 @@ insert into recipients(message,address,type,position) values (101,101,0,0),(101,
 	}
 }
 
-func TestRecipientIndexFailureDoesNotApplyStagedEvidence(t *testing.T) {
+func TestRecipientIndexFailurePreservesOnlySuccessfulScopeEvidence(t *testing.T) {
 	c, _ := recipientIndexFixture(t, `
 insert into addresses(ROWID,address,comment) values (101,'indexed@example.com','');
 insert into recipients(message,address,type,position) values (101,101,0,0);`)
-	messages := []Message{recipientIndexPending("101", "Work", "INBOX"), recipientIndexPending("103", "Missing", "INBOX")}
-	want := append([]Message(nil), messages...)
+	messages := []Message{recipientIndexPending("101", "Work", "INBOX"), recipientIndexPending("101", "Missing", "INBOX")}
+	wantFailedScope := messages[1]
 	if err := c.enrichRecipientIndexEvidence("", "", messages); err == nil {
 		t.Fatal("unresolvable later scope unexpectedly succeeded")
 	}
-	if !reflect.DeepEqual(messages, want) {
-		t.Fatal("a later scope failure applied earlier staged evidence")
+	if !reflect.DeepEqual(messages[0].ToRecipients, []string{"indexed@example.com"}) || messages[0].RecipientStatus.To.State != "partial" {
+		t.Fatalf("later failure discarded scoped index evidence: %+v", messages[0])
+	}
+	if !reflect.DeepEqual(messages[1], wantFailedScope) {
+		t.Fatalf("successful scope leaked index evidence into a failed scope: %+v", messages[1])
 	}
 }
 

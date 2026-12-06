@@ -1,6 +1,7 @@
 package mail
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,7 +74,7 @@ func TestRecipientIndexIntegrationTargetedEnrichmentSkipsMail(t *testing.T) {
 
 func TestRecipientIndexIntegrationExactScanSeparatesMatchAndFieldCoverage(t *testing.T) {
 	client, _, events := recipientIndexIntegrationFixture(t, `insert into recipients values(105,201,0,0);`)
-	result, err := client.ScanMessages(ScanRequest{Scopes: []SearchMailbox{{"Work", "INBOX"}}, Recipient: "target@example.test", Query: "indexed subject"})
+	result, err := client.ScanMessages(ScanRequest{Scopes: []SearchMailbox{{"Work", "INBOX"}}, Recipient: "target@example.test", Query: "indexed subject", Limit: 1})
 	if err != nil || !result.Complete || len(result.Messages) != 1 {
 		t.Fatalf("scan result=%+v err=%v", result, err)
 	}
@@ -83,6 +84,56 @@ func TestRecipientIndexIntegrationExactScanSeparatesMatchAndFieldCoverage(t *tes
 	}
 	if events.Load() != 0 {
 		t.Fatalf("known scan match requested %d Mail events", events.Load())
+	}
+}
+
+func TestRecipientScanUsesExactPhysicalMailbox(t *testing.T) {
+	client, _, events := recipientIndexIntegrationFixture(t, `
+		update mailboxes set url='imap://ABC/Nested/INBOX' where ROWID=2;
+		insert into recipients values(105,201,0,0);
+	`)
+	req := ScanRequest{Scopes: []SearchMailbox{{"Work", "INBOX"}}, Recipient: "target@example.test", Limit: 1}
+	root, err := client.ScanMessages(req)
+	if err != nil || root.Complete || root.NextCursor == "" || len(root.Messages) != 0 || root.Coverage[0].Error == "" {
+		t.Fatalf("missing root coverage=%+v err=%v", root, err)
+	}
+	req.Scopes[0].Mailbox = "Nested/INBOX"
+	nested, err := client.ScanMessages(req)
+	if err != nil || !nested.Complete || len(nested.Messages) != 1 || nested.Messages[0].Mailbox != "Nested/INBOX" {
+		t.Fatalf("explicit nested coverage=%+v err=%v", nested, err)
+	}
+	assertRecipientIndexIntegrationMatch(t, nested.Messages[0].Message)
+	if events.Load() != 0 {
+		t.Fatalf("resolved known matches using %d Mail events", events.Load())
+	}
+}
+
+func TestRecipientScanRetriesActualSharedTimeoutAfterIndexPrefix(t *testing.T) {
+	client, root, events := recipientIndexIntegrationFixture(t, `
+		update messages set deleted=0 where ROWID=104;
+		insert into messages(ROWID,subject,sender,summary,mailbox,date_received,date_sent,read,flagged,deleted,size)
+			values (107,1,1,1,1,1690000000,1690000000,0,0,0,1234);
+		insert into labels values(107,2);
+		insert into recipients values(107,201,0,0);
+	`)
+	owner := filepath.Join(root, "ABC", "[Gmail].mbox", "All Mail.mbox", "UUID", "Data", "Messages")
+	writeEMLX(t, filepath.Join(owner, "104.emlx"), "To: target@example.test\n\nbody")
+	client.shared.nativeSender = func(context.Context, ae.Event) (ae.Value, ae.Stats, error) {
+		events.Add(1)
+		return ae.Value{}, ae.Stats{}, context.DeadlineExceeded
+	}
+	req := ScanRequest{Scopes: []SearchMailbox{{"Work", "INBOX"}}, Recipient: "target@example.test", Limit: 3}
+	first, err := client.ScanMessages(req)
+	if err != nil || first.Complete || first.NextCursor == "" || len(first.Messages) != 1 || first.Messages[0].ID != "107" ||
+		first.Coverage[0].Error == "" || first.Coverage[0].Inspected != 1 || first.Coverage[0].Remaining != 2 || events.Load() == 0 {
+		t.Fatalf("interrupted scan=%+v err=%v Mail events=%d", first, err, events.Load())
+	}
+	writeEMLX(t, filepath.Join(owner, "105.emlx"), "To: target@example.test\n\nbody")
+	req.Cursor = first.NextCursor
+	last, err := client.ScanMessages(req)
+	if err != nil || !last.Complete || len(last.Messages) != 2 || last.Messages[0].ID != "105" || last.Messages[1].ID != "104" ||
+		last.Coverage[0].Inspected != 2 {
+		t.Fatalf("resumed scan=%+v err=%v", last, err)
 	}
 }
 

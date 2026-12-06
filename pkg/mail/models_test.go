@@ -60,7 +60,7 @@ func TestMessageMarshalJSONLinkInventory(t *testing.T) {
 	}
 }
 
-func TestMessageMarshalMarksUninspectedRecipientFields(t *testing.T) {
+func TestMessageMarshalOmitsUninspectedRecipientStatus(t *testing.T) {
 	// Older cache/journal entries have arrays but no recipient evidence status.
 	var cached Message
 	if err := json.Unmarshal([]byte(`{"id":"42","toRecipients":[],"ccRecipients":[],"bccRecipients":[]}`), &cached); err != nil {
@@ -70,13 +70,59 @@ func TestMessageMarshalMarksUninspectedRecipientFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["recipientStatus"]; ok {
+		t.Fatalf("uninspected message emitted recipientStatus: %s", encoded)
+	}
+	for _, field := range []string{"toRecipients", "ccRecipients", "bccRecipients"} {
+		if got := string(fields[field]); got != "[]" {
+			t.Errorf("%s = %q, want []", field, got)
+		}
+	}
 	var observed Message
 	if err := json.Unmarshal(encoded, &observed); err != nil {
 		t.Fatal(err)
 	}
 	for _, field := range recipientFields(&observed) {
-		if field.status.State != "not-requested" || field.status.Source != "" || len(*field.values) != 0 {
+		if *field.status != (RecipientFieldStatus{}) || len(*field.values) != 0 {
 			t.Fatalf("old empty arrays became recipient evidence: %s: %+v", field.name, *field.status)
 		}
+	}
+}
+
+func TestMessageMarshalIncludesInspectedRecipientFields(t *testing.T) {
+	message := Message{
+		ToRecipients: []string{"target@example.test"},
+		DeliveredTo:  []string{"delivery@example.test"},
+		OriginalTo:   []string{"original@example.test"},
+		RecipientStatus: RecipientStatus{
+			To:          RecipientFieldStatus{State: "available", Source: "disk"},
+			Cc:          RecipientFieldStatus{State: "unavailable", Error: "malformed field"},
+			DeliveredTo: RecipientFieldStatus{State: "available", Source: "disk"},
+			OriginalTo:  RecipientFieldStatus{State: "available", Source: "mail"},
+		},
+		LinkStatus: &LinkExtractionStatus{Complete: true},
+	}
+	data, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Message
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := message.RecipientStatus
+	want.Bcc.State = "not-requested"
+	if got.RecipientStatus != want {
+		t.Errorf("status = %+v, want %+v", got.RecipientStatus, want)
+	}
+	if !reflect.DeepEqual(got.DeliveredTo, message.DeliveredTo) || !reflect.DeepEqual(got.OriginalTo, message.OriginalTo) {
+		t.Errorf("delivery addresses = %v, %v", got.DeliveredTo, got.OriginalTo)
+	}
+	if got.CcRecipients == nil || got.BccRecipients == nil || got.Links == nil {
+		t.Errorf("empty recipient and link inventories must remain arrays: %s", data)
 	}
 }

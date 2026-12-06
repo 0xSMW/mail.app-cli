@@ -19,12 +19,13 @@ import (
 )
 
 type indexMailbox struct {
-	ID          int
-	URL         string
-	Name        string
-	TotalCount  int
-	UnreadCount int
-	Ambiguous   int
+	ID                 int
+	URL                string
+	Name               string
+	TotalCount         int
+	UnreadCount        int
+	Ambiguous          int
+	recipientAccountID string
 }
 
 type indexMessage struct {
@@ -317,6 +318,9 @@ func (c *Client) resolveIndexMailbox(accountName, mailboxName string) (*indexMai
 	if accountName == "" || mailboxName == "" {
 		return nil, false, nil
 	}
+	if recipientQueryPhysicalMailbox(c.Context(), accountName, mailboxName) {
+		return c.resolvePhysicalRecipientMailbox(SearchMailbox{Account: accountName, Mailbox: mailboxName})
+	}
 
 	account, err := c.accountByName(accountName)
 	if err != nil {
@@ -367,6 +371,57 @@ func (c *Client) resolveIndexMailbox(accountName, mailboxName string) (*indexMai
 		UnreadCount: rows[0].UnreadCount,
 	}
 	return mbox, true, nil
+}
+
+func (c *Client) resolvePhysicalRecipientMailbox(scope SearchMailbox) (*indexMailbox, bool, error) {
+	scopes := c.Context().Value(recipientQueryPhysicalScopesKey{}).(recipientQueryPhysicalScopes)
+	physical, pinned := scopes[scope]
+	if physical.ambiguous {
+		return nil, false, fmt.Errorf("physical mailbox path is ambiguous in Mail Envelope Index: %s", scope.Mailbox)
+	}
+	var where string
+	var rawPath string
+	if pinned {
+		where = fmt.Sprintf("ROWID = %d and url = %s collate binary", physical.id, sqlQuote(physical.url))
+	} else {
+		// Explicit scope names refer to complete index paths. Archive aliases
+		// are handled by the regular resolver before this can be called.
+		account, err := c.accountByName(scope.Account)
+		if err != nil {
+			return nil, false, err
+		}
+		where = indexMailboxExactCondition(account.ID, scope.Mailbox)
+		if !strings.EqualFold(scope.Mailbox, "INBOX") {
+			rawPath = escapeMailboxURLPath(scope.Mailbox)
+			where += " order by case when " + indexMailboxPath(account.ID) + " = " + sqlQuote(rawPath) + " then 0 else 1 end, ROWID"
+		}
+	}
+	var rows []indexMailbox
+	if err := c.runEnvelopeIndexQuery("select ROWID as ID, url as URL from mailboxes where "+where+" limit 2;", &rows); err != nil {
+		return nil, false, err
+	}
+	if len(rows) == 0 {
+		if pinned {
+			return nil, false, fmt.Errorf("physical mailbox changed during recipient query: %s", scope.Mailbox)
+		}
+		return nil, false, nil
+	}
+	indexedPath := func(box indexMailbox) string {
+		_, authority, _ := strings.Cut(box.URL, "://")
+		_, path, _ := strings.Cut(authority, "/")
+		return path
+	}
+	if len(rows) != 1 && (rawPath == "" || indexedPath(rows[0]) != rawPath || indexedPath(rows[1]) == rawPath) {
+		return nil, false, fmt.Errorf("physical mailbox path is ambiguous in Mail Envelope Index: %s", scope.Mailbox)
+	}
+	box := &rows[0]
+	box.Name = scope.Mailbox
+	_, authority, _ := strings.Cut(box.URL, "://")
+	box.recipientAccountID, _, _ = strings.Cut(authority, "/")
+	if !pinned {
+		scopes[scope] = recipientQueryPhysicalScope{id: box.ID, url: box.URL}
+	}
+	return box, true, nil
 }
 
 func (c *Client) queryIndexMailboxCandidate(predicate string, rows *[]indexMailbox) error {
@@ -508,11 +563,17 @@ select
 }
 
 func indexMailboxMembershipCondition(mbox *indexMailbox) string {
-	if isArchiveAlias(mbox.Name) {
-		return "m.mailbox = " + strconv.Itoa(mbox.ID)
-	}
 	mailboxID := strconv.Itoa(mbox.ID)
-	return "(m.mailbox = " + mailboxID + " or " + indexLabelMembershipCondition(mailboxID) + ")"
+	condition := "m.mailbox = " + mailboxID
+	gmailAllMail := mbox.URL != "" && strings.HasSuffix(mbox.URL, "/%5BGmail%5D/All%20Mail")
+	if !isArchiveAlias(mbox.Name) || mbox.recipientAccountID != "" && !gmailAllMail {
+		condition = "(" + condition + " or " + indexLabelMembershipCondition(mailboxID) + ")"
+	}
+	if mbox.recipientAccountID != "" {
+		// Keep label membership in the owning account and reject a reused row ID.
+		condition += " and " + indexAccountCondition(mbox.recipientAccountID) + " and exists (select 1 from mailboxes scope_mb where scope_mb.ROWID = " + mailboxID + " and scope_mb.url = " + sqlQuote(mbox.URL) + " collate binary)"
+	}
+	return condition
 }
 
 func indexLabelMembershipCondition(mailboxID string) string {
@@ -692,6 +753,12 @@ func (c *Client) scanMessagesFromIndex(accountName string, mbox *indexMailbox, r
 		return scanPage{}, err
 	}
 	page := scanPage{Messages: indexMessagesToMessages(rows)}
+	if req.Recipient != "" {
+		page.positions = make([]ScanPosition, len(rows))
+		for i, row := range rows {
+			page.positions[i] = ScanPosition{ReceivedUnix: row.ReceivedUnix, ID: row.ID}
+		}
+	}
 	if len(rows) == 0 {
 		return page, nil
 	}

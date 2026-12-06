@@ -40,7 +40,7 @@ func (a *application) newUnifiedCmd(use, short, mailboxType string) *cobra.Comma
 		Use:   use,
 		Short: short,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			recipient, err := normalizeRecipientFilter(a.msgRecipient, cmd)
+			recipient, err := validateRecipientFilter(a.msgRecipient, cmd)
 			if err != nil {
 				return err
 			}
@@ -86,7 +86,7 @@ delete, and move commands do the same work and accept several IDs.`,
 			annotationAgentNotes: "Results are cached 5 minutes per query; pass --no-cache after a mutation from another tool. --with-content is slow; prefer show for one body.",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			recipient, err := normalizeRecipientFilter(a.msgRecipient, cmd)
+			recipient, err := validateRecipientFilter(a.msgRecipient, cmd)
 			if err != nil {
 				return err
 			}

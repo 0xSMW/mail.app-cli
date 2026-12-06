@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +19,11 @@ import (
 )
 
 const maxRecipientHeaderBytes = 256 << 10
+const maxRecipientCollectionBytes = 256 << 10
+const maxRecipientScriptOutputBytes = 8 << 20
 const recipientReadBudget = 15 * time.Second
+
+type recipientCachedAccountsOnly struct{}
 
 // Available means the stored field was inspected, including when absent. It
 // does not reconstruct envelope recipients or Bcc removed before delivery.
@@ -169,11 +174,24 @@ func (c *Client) EnrichMessagesWithRecipients(accountName, mailboxName string, m
 	return c.enrichMessagesWithRecipients(accountName, mailboxName, messages, "")
 }
 
-// A known positive exact match needs no further Mail reads. Index evidence
-// remains partial and cannot establish absence or a complete recipient list.
+// EnrichMessagesWithDiskRecipients uses only locally available recipient
+// evidence and account identities already held by the client.
+func (c *Client) EnrichMessagesWithDiskRecipients(accountName, mailboxName string, messages []Message) []Message {
+	local := c.WithContext(context.WithValue(c.Context(), recipientCachedAccountsOnly{}, true))
+	messages, _ = local.enrichMessagesWithRecipientFailures(accountName, mailboxName, messages, "")
+	return messages
+}
+
 func (c *Client) enrichMessagesWithRecipients(accountName, mailboxName string, messages []Message, recipient string) []Message {
+	messages, _ = c.enrichMessagesWithRecipientFailures(accountName, mailboxName, messages, recipient)
+	return messages
+}
+
+// Failures reports the shared automation error for each interrupted row.
+// Scan and query callers use it within a single account and mailbox.
+func (c *Client) enrichMessagesWithRecipientFailures(accountName, mailboxName string, messages []Message, recipient string) ([]Message, map[string]error) {
 	if len(messages) == 0 {
-		return messages
+		return messages, nil
 	}
 	ctx, cancel := context.WithTimeout(c.Context(), recipientReadBudget)
 	defer cancel()
@@ -186,8 +204,8 @@ func (c *Client) enrichMessagesWithRecipients(accountName, mailboxName string, m
 		messages[i].DeliveredTo, messages[i].OriginalTo = nil, nil
 		messages[i].RecipientStatus = RecipientStatus{}
 	}
-	paths, pathErr := client.recipientFilePathsForMessages(accountName, mailboxName, messages)
-	if pathErr == nil {
+	paths := client.recipientFilePathsForMessages(accountName, mailboxName, messages)
+	if len(paths) > 0 {
 		jobs := make(chan int)
 		var workers sync.WaitGroup
 		for worker := 0; worker < 4 && worker < len(messages); worker++ {
@@ -221,13 +239,16 @@ func (c *Client) enrichMessagesWithRecipients(accountName, mailboxName string, m
 	// cached headers are missing. Unsupported schemas still use scoped Mail reads.
 	_ = client.enrichRecipientIndexEvidence(accountName, mailboxName, messages)
 	pending := []int{}
-	for i := range messages {
-		if recipient != "" {
-			if matched, _ := MatchRecipient(messages[i], recipient); matched {
+	if ctx.Value(recipientCachedAccountsOnly{}) == nil {
+		for i := range messages {
+			if messages[i].RecipientStatus.complete() {
 				continue
 			}
-		}
-		if !messages[i].RecipientStatus.complete() {
+			if recipient != "" {
+				if _, known := MatchRecipient(messages[i], recipient); known {
+					continue
+				}
+			}
 			pending = append(pending, i)
 		}
 	}
@@ -248,6 +269,7 @@ func (c *Client) enrichMessagesWithRecipients(accountName, mailboxName string, m
 		}
 	}
 	pending = append(addressed, delivery...)
+	var failures map[string]error
 	if len(pending) > 0 {
 		var err error
 		attempted := make(map[int]bool)
@@ -298,9 +320,16 @@ func (c *Client) enrichMessagesWithRecipients(accountName, mailboxName string, m
 			}
 		}
 		if err != nil {
+			systemic := recipientSystemicError(err)
 			for _, i := range pending {
 				if completed[i] {
 					continue
+				}
+				if systemic && !messages[i].RecipientStatus.complete() {
+					if failures == nil {
+						failures = make(map[string]error)
+					}
+					failures[messages[i].ID] = err
 				}
 				rowErr := err
 				if !attempted[i] {
@@ -328,7 +357,7 @@ func (c *Client) enrichMessagesWithRecipients(accountName, mailboxName string, m
 	if unavailable > 0 {
 		c.warn(fmt.Sprintf("recipient fields incomplete for %d of %d messages; inspect recipientStatus", unavailable, len(messages)))
 	}
-	return messages
+	return messages, failures
 }
 func recipientScope(m Message, account, mailbox string) (string, string) {
 	if account == "" {
@@ -342,7 +371,7 @@ func recipientScope(m Message, account, mailbox string) (string, string) {
 
 // Keep file evidence tied to each row's effective scope. Local IDs identify
 // files, but a valid scope's lookup cannot authorize another row's read.
-func (c *Client) recipientFilePathsForMessages(account, mailbox string, messages []Message) ([]string, error) {
+func (c *Client) recipientFilePathsForMessages(account, mailbox string, messages []Message) []string {
 	type scope struct{ account, mailbox string }
 	type group struct {
 		scope scope
@@ -361,7 +390,7 @@ func (c *Client) recipientFilePathsForMessages(account, mailbox string, messages
 		}
 		g.rows = append(g.rows, i)
 	}
-	paths := make([]string, len(messages))
+	var paths []string
 	for _, g := range groups {
 		selected := make([]Message, len(g.rows))
 		for j, i := range g.rows {
@@ -369,13 +398,23 @@ func (c *Client) recipientFilePathsForMessages(account, mailbox string, messages
 		}
 		resolved, err := c.messageFilePathsForMessages(g.scope.account, g.scope.mailbox, selected)
 		if err != nil {
-			return nil, err
+			for _, i := range g.rows {
+				if resolved[messages[i].ID] == "" {
+					unavailableRecipients(&messages[i], err)
+				}
+			}
+		}
+		if len(resolved) == 0 {
+			continue
+		}
+		if paths == nil {
+			paths = make([]string, len(messages))
 		}
 		for _, i := range g.rows {
 			paths[i] = resolved[messages[i].ID]
 		}
 	}
-	return paths, nil
+	return paths
 }
 
 // Resolve collection membership explicitly: Mail can resolve a by-ID specifier
@@ -432,7 +471,11 @@ func (n *nativeMail) recipientMessageReferenceWithCache(account, mailbox, messag
 	if box.Kind == "" {
 		if err := n.phase("recipient_mailbox", func() error {
 			var err error
-			box, err = n.mailbox(acc, mailbox)
+			if recipientQueryPhysicalMailbox(n.ctx, account, mailbox) {
+				box, err = n.recipientPhysicalMailbox(acc, mailbox)
+			} else {
+				box, err = n.mailbox(acc, mailbox)
+			}
 			return err
 		}); err != nil {
 			return ae.Value{}, err
@@ -444,7 +487,7 @@ func (n *nativeMail) recipientMessageReferenceWithCache(account, mailbox, messag
 	var ref ae.Value
 	err := n.phase("recipient_membership", func() error {
 		selector := ae.ByTest("mssg", ae.Comparison("=   ", ae.Property("ID  ", ae.Examined()), ae.Int(id)), box)
-		value, err := n.get(ae.Property("ID  ", selector))
+		value, err := n.getRecipientEvidence(ae.Property("ID  ", selector), 1024)
 		if err != nil {
 			return err
 		}
@@ -461,6 +504,75 @@ func (n *nativeMail) recipientMessageReferenceWithCache(account, mailbox, messag
 	return ref, err
 }
 
+func (n *nativeMail) recipientPhysicalMailbox(account ae.Value, mailbox string) (ae.Value, error) {
+	box, err := n.mailboxNamed(account, mailbox, true)
+	if !strings.EqualFold(mailbox, "INBOX") || !errors.Is(err, ErrNotFound) {
+		return box, err
+	}
+	// The application Inbox groups account-owned mailboxes, including
+	// localized folders whose index name is still the logical INBOX.
+	id, err := n.stringProperty("ID  ", account)
+	if err != nil {
+		return ae.Value{}, err
+	}
+	if id == "" {
+		return ae.Value{}, fmt.Errorf("Mail returned an empty account ID")
+	}
+	root, err := n.get(ae.Property("inmb", ae.Null()))
+	if err != nil && !nativeOptionalProperty(err) {
+		return ae.Value{}, err
+	}
+	if !nativeReference(root) {
+		return ae.Value{}, notFound("mailbox", mailbox)
+	}
+	boxes, err := n.collection("mbxp", root)
+	if err != nil {
+		return ae.Value{}, err
+	}
+	if len(boxes) > 4096 {
+		return ae.Value{}, fmt.Errorf("Inbox mailbox collection exceeds 4096 entries")
+	}
+	var match ae.Value
+	for _, box := range boxes {
+		owner, err := n.get(ae.Property("mact", box))
+		if err != nil {
+			return ae.Value{}, err
+		}
+		if owner.Kind == "null" || (owner.Kind == "enum" || owner.Kind == "type") && owner.Code == "msng" {
+			continue
+		}
+		if !nativeReference(owner) {
+			return ae.Value{}, fmt.Errorf("Mail returned an invalid Inbox mailbox account")
+		}
+		ownerID, err := n.stringProperty("ID  ", owner)
+		if err != nil {
+			return ae.Value{}, err
+		}
+		if ownerID != id {
+			continue
+		}
+		name, err := n.stringProperty("pnam", box)
+		if err != nil {
+			return ae.Value{}, err
+		}
+		_, path, err := n.canonicalMailboxPath(nativeMailboxRef{ref: box, name: name}, id, true)
+		if err != nil {
+			return ae.Value{}, err
+		}
+		if strings.TrimSpace(path) == "" || strings.Contains(path, "/") {
+			continue
+		}
+		if match.Kind != "" {
+			return ae.Value{}, fmt.Errorf("Inbox mailbox is ambiguous in the requested account")
+		}
+		match = box
+	}
+	if match.Kind == "" {
+		return ae.Value{}, notFound("mailbox", mailbox)
+	}
+	return match, nil
+}
+
 func (n *nativeMail) readMessageRecipients(account, mailbox string, m *Message) error {
 	return n.readMessageRecipientsWithCache(account, mailbox, m, nil)
 }
@@ -472,14 +584,17 @@ func (n *nativeMail) readMessageRecipientsWithCache(account, mailbox string, m *
 	}
 	var headers string
 	err = n.phase("recipient_headers", func() error {
-		var err error
-		headers, err = n.stringProperty("alhe", ref)
+		value, err := n.getRecipientEvidence(ae.Property("alhe", ref), maxRecipientHeaderBytes)
+		if err != nil {
+			return err
+		}
+		headers, err = nativeString(value, "Mail message headers")
 		return err
 	})
-	if err == nil && strings.TrimSpace(headers) != "" {
+	if err == nil {
 		if len(headers) > maxRecipientHeaderBytes {
 			err = fmt.Errorf("Mail message headers exceed %d bytes", maxRecipientHeaderBytes)
-		} else {
+		} else if strings.TrimSpace(headers) != "" {
 			var header netmail.Header
 			header, err = headerTextMessage(headers)
 			if err == nil {
@@ -499,9 +614,22 @@ func (n *nativeMail) readMessageRecipientsWithCache(account, mailbox string, m *
 		}
 		var values []string
 		e := n.phase("recipient_"+strings.ToLower(field.name), func() error {
-			var err error
-			values, err = n.recipients(ref, class)
-			return err
+			value, err := n.getRecipientEvidence(ae.Property("radd", ae.All(class, ref)), maxRecipientCollectionBytes)
+			if err != nil {
+				return err
+			}
+			values, err = nativeStrings(value, "recipient addresses", "recipient address", true)
+			if err != nil {
+				return err
+			}
+			remaining := maxRecipientCollectionBytes
+			for _, address := range values {
+				remaining -= len(address) + 1
+				if remaining < 0 {
+					return fmt.Errorf("Mail recipient collection exceeds %d bytes", maxRecipientCollectionBytes)
+				}
+			}
+			return nil
 		})
 		if e != nil {
 			if recipientSystemicError(e) {
@@ -518,10 +646,152 @@ func (n *nativeMail) readMessageRecipientsWithCache(account, mailbox string, m *
 	return nil
 }
 
+func (n *nativeMail) getRecipientEvidence(object ae.Value, textLimit int) (ae.Value, error) {
+	// The flattened descriptor can contain UTF-16 and list/type information.
+	// Check its size before decoding and check actual UTF-8 lengths in Go.
+	return n.sendEvent(ae.Event{
+		Class: "core", ID: "getd", Params: map[string]ae.Value{"----": object},
+		Timeout: defaultAutomationTimeout, MaxReplyBytes: 2*textLimit + (64 << 10),
+	})
+}
+
 func recipientSystemicError(err error) bool {
 	var lock *AutomationLockTimeoutError
 	return nativeAppleError(err, -1743, -1712, -609, -600, -10004) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &lock)
 }
+
+const jxaRecipientScopeHelper = `
+function recipientSystemic(e) {
+ return e && [-1712, -609, -600, -1743, -10004].includes(e.errorNumber);
+}
+function recipientMissing(e) {
+ return e && [-1728, -1708].includes(e.errorNumber);
+}
+function recipientAccount(mail, name) {
+ const accounts = mail.accounts.whose({name: name})();
+ if (accounts.length !== 1 || accounts[0].name() !== name) throw new Error('recipient account cannot be identified uniquely');
+ recipientAccountID(accounts[0]);
+ return accounts[0];
+}
+function recipientAccountID(account) {
+ const id = account && account.id();
+ if (typeof id !== 'string' || !id.trim()) throw new Error('recipient account ID is unavailable');
+ return id;
+}
+function recipientMailboxPath(box, accountID) {
+ if (recipientAccountID(box.account()) !== accountID) throw new Error('mailbox resolved outside requested recipient account');
+ const parts = [];
+ let current = box;
+ for (let depth = 0; depth <= 32; depth++) {
+  const name = current.name();
+  if (typeof name !== 'string' || !name.trim()) throw new Error('recipient mailbox name is unavailable');
+  parts.unshift(name);
+  let parent;
+  try {parent = current.container();} catch(e) {
+   if (e.errorNumber === -1728) return parts;
+   throw e;
+  }
+  if (parent === null || parent === undefined) return parts;
+  // Mail can return the account object as the outermost container.
+  try {
+   if (typeof parent.id === 'function' && parent.id() === accountID) return parts;
+  } catch(e) {if (!recipientMissing(e)) throw e;}
+  current = parent;
+ }
+ throw new Error('recipient mailbox hierarchy exceeds 32 levels');
+}
+function recipientMailbox(account, requested, archiveAlias, physical) {
+ const id = recipientAccountID(account);
+ const name = requested.normalize('NFC');
+ const inbox = name.toLowerCase() === 'inbox';
+ if (inbox && typeof account.inbox === 'function') {
+  let box;
+  try {box = account.inbox();} catch(e) {
+   if (!recipientMissing(e)) throw e;
+  }
+  if (box !== null && box !== undefined) {
+   const path = recipientMailboxPath(box, id);
+   if (!physical || (path.length === 1 && !path[0].includes('/'))) return box;
+  }
+ }
+ const byName = new Map();
+ const archive = archiveAlias && !physical;
+ function candidate(leaf) {
+  return archive ? ['All Mail', 'Archive'].includes(leaf) :
+   leaf === name || name.endsWith('/' + leaf) || (inbox && leaf.toLowerCase() === 'inbox');
+ }
+ function consider(box, leaf) {
+  const path = recipientMailboxPath(box, id).join('/').normalize('NFC');
+  if (archive || (!physical && !name.includes('/')) || path === name || (inbox && path.toLowerCase() === 'inbox')) {
+   const key = archive ? leaf : name;
+   const choices = byName.get(key) || [];
+   choices.push(box);
+   byName.set(key, choices);
+  }
+ }
+ let visited = 0;
+ function count(count) {
+  visited += count;
+  if (visited > 4096) throw new Error('recipient mailbox hierarchy exceeds 4096 entries');
+ }
+ function walk(container, depth) {
+  if (depth > 32) throw new Error('recipient mailbox hierarchy exceeds 32 levels');
+  // Ask for names by level so unrelated leaf mailboxes need no individual
+  // round trip. Older transports can require one getter per mailbox.
+  const list = container.mailboxes;
+  let names, children;
+  try {
+   names = list.name();
+   if (names.length === 0) return;
+   children = list.mailboxes.name();
+   if (children.length !== names.length || children.some(level => !Array.isArray(level))) throw new Error('inconsistent mailbox child names');
+  } catch(e) {
+   if (recipientSystemic(e)) throw e;
+   const boxes = container.mailboxes();
+   count(boxes.length);
+   for (const box of boxes) {
+    const leaf = box.name().normalize('NFC');
+    if (candidate(leaf)) consider(box, leaf);
+    walk(box, depth + 1);
+   }
+   return;
+  }
+  count(names.length);
+  for (let i = 0; i < names.length; i++) {
+   const leaf = names[i].normalize('NFC');
+   const matches = candidate(leaf);
+   const hasChildren = children[i] && children[i].length > 0;
+   if (!matches && !hasChildren) continue;
+   const box = list[i];
+   if (box.name() !== names[i]) throw new Error('recipient mailbox collection changed during lookup');
+   if (matches) consider(box, leaf);
+   if (hasChildren) walk(box, depth + 1);
+  }
+ }
+ walk(account, 0);
+ let matches = archive ? byName.get('All Mail') || byName.get('Archive') : byName.get(name);
+ if (!matches && inbox && typeof mail.inbox === 'function') {
+  let root;
+  try {root = mail.inbox();} catch(e) {
+   if (!recipientMissing(e)) throw e;
+  }
+  if (root !== null && root !== undefined) {
+   const boxes = root.mailboxes();
+   count(boxes.length);
+   matches = [];
+   for (const box of boxes) {
+    const owner = box.account();
+    if (owner === null || owner === undefined || recipientAccountID(owner) !== id) continue;
+    const path = recipientMailboxPath(box, id);
+    if (path.length === 1 && !path[0].includes('/')) matches.push(box);
+   }
+  }
+ }
+ if (!matches || matches.length === 0) return null;
+ if (matches.length !== 1) throw new Error('recipient mailbox name is ambiguous');
+ return matches[0];
+}
+`
 
 func (c *Client) readLegacyMessageRecipients(account, mailbox string, m *Message) error {
 	id, err := strconv.ParseInt(m.ID, 10, 64)
@@ -530,24 +800,49 @@ func (c *Client) readLegacyMessageRecipients(account, mailbox string, m *Message
 	}
 	script := fmt.Sprintf(`
 const mail=Application('Mail');
-const requestedMailbox='%s';
 %s
 const result={headers:null,to:null,cc:null,bcc:null,errors:{},failure:null};
+function diagnostic(e) {return String(e).slice(0, 1024);}
+function utf8Bytes(text, limit) {
+ if (typeof text !== 'string') throw new Error('Mail recipient evidence is not text');
+ if (text.length > limit) return limit + 1;
+ let bytes = 0;
+ for (const character of text) {
+  const code = character.codePointAt(0);
+  bytes += code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4;
+  if (bytes > limit) break;
+ }
+ return bytes;
+}
 try {
- const acc=mail.accounts.byName('%s');acc.name();
- const mbox=%s;
+ const acc=recipientAccount(mail, '%s');
+ const mbox=recipientMailbox(acc, '%s', %t, %t);
+ if (!mbox) throw new Error('mailbox not found in requested recipient scope');
  const matches=mbox.messages.whose({id:{_equals:%d}})();
  if(matches.length!==1 || Number(matches[0].id())!==%d) throw new Error('message not found in requested recipient scope');
  const msg=matches[0];
- function systemic(e) {return isTransportError(e) || e.errorNumber===-1743 || e.errorNumber===-10004;}
- try {result.headers=msg.allHeaders();} catch(e) {if(systemic(e)) throw e;result.errors.headers=String(e);}
+ try {
+  const headers=msg.allHeaders();
+  if (utf8Bytes(headers, %d) > %d) throw new Error('Mail message headers exceed %d bytes');
+  result.headers=headers;
+ } catch(e) {if(recipientSystemic(e)) throw e;result.errors.headers=diagnostic(e);}
  // Return collections alongside headers so Go can recover an individual
  // malformed field without fetching content or launching another process.
  for(const [key,property] of [['to','toRecipients'],['cc','ccRecipients'],['bcc','bccRecipients']]) {
-  try {result[key]=msg[property]().map(r=>r.address());} catch(e) {if(systemic(e)) throw e;result.errors[key]=String(e);}
+  try {
+   const values=[];
+   let remaining=%d;
+   for (const recipient of msg[property]()) {
+    const address=recipient.address();
+    remaining-=utf8Bytes(address, remaining)+1;
+    if (remaining < 0) throw new Error('Mail recipient collection exceeds %d bytes');
+    values.push(address);
+   }
+   result[key]=values;
+  } catch(e) {if(recipientSystemic(e)) throw e;result.errors[key]=diagnostic(e);}
  }
-} catch(e) {result.failure={number:e.errorNumber || 0,message:String(e)};}
-JSON.stringify(result);`, escapeJSString(mailbox), jxaMailboxLookupHelper(), escapeJSString(account), jxaMailboxLookupExpression(mailbox), id, id)
+} catch(e) {result.failure={number:e.errorNumber || 0,message:diagnostic(e)};}
+JSON.stringify(result);`, jxaRecipientScopeHelper, escapeJSString(account), escapeJSString(mailbox), isArchiveAlias(mailbox), recipientQueryPhysicalMailbox(c.Context(), account, mailbox), id, id, maxRecipientHeaderBytes, maxRecipientHeaderBytes, maxRecipientHeaderBytes, maxRecipientCollectionBytes, maxRecipientCollectionBytes)
 	var result struct {
 		Headers     *string `json:"headers"`
 		To, Cc, Bcc *[]string
@@ -557,8 +852,12 @@ JSON.stringify(result);`, escapeJSString(mailbox), jxaMailboxLookupHelper(), esc
 			Message string `json:"message"`
 		} `json:"failure"`
 	}
-	if err := c.runJXAJSON(script, recipientReadBudget, "recipients", &result); err != nil {
+	output, err := runAutomationWithOutputLimit(c.Context(), "jxa", recipientReadBudget, maxRecipientScriptOutputBytes, "-l", "JavaScript", "-e", script)
+	if err != nil {
 		return err
+	}
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		return fmt.Errorf("failed to parse recipients JSON: %w", err)
 	}
 	// A later getter may fail after headers or other collections succeeded.
 	// Preserve those observations before propagating the systemic error.
@@ -672,11 +971,10 @@ func (c *Client) GetMessageMetadataJSON(account, mailbox, id string) (*Message, 
 	}
 	script := fmt.Sprintf(`
 const mail=Application('Mail');
-const requestedMailbox='%s';
 %s
-const acc=mail.accounts.byName('%s');acc.name();
-const mbox=%s;
-const matches=mbox.messages.whose({id:{_equals:%d}})();
+const acc=recipientAccount(mail, '%s');
+const mbox=recipientMailbox(acc, '%s', %t, false);
+const matches=mbox ? mbox.messages.whose({id:{_equals:%d}})() : [];
 if(matches.length>1) throw new Error('message ID is ambiguous');
 let result=null;
 if(matches.length===1) {
@@ -684,6 +982,6 @@ if(matches.length===1) {
  if(Number(msg.id())!==%d) throw new Error('message ID changed');
  result={%s};
 }
-JSON.stringify(result);`, escapeJSString(mailbox), jxaMailboxLookupHelper(), escapeJSString(account), jxaMailboxLookupExpression(mailbox), number, number, jxaMessageProjection{ID: "String(msg.id())", Size: "msg.messageSize()", Mailbox: "mbox.name()", Account: "acc.name()"}.fields())
+JSON.stringify(result);`, jxaRecipientScopeHelper, escapeJSString(account), escapeJSString(mailbox), isArchiveAlias(mailbox), number, number, jxaMessageProjection{ID: "String(msg.id())", Size: "msg.messageSize()", Mailbox: "mbox.name()", Account: "acc.name()"}.fields())
 	return c.runJXAMessage(script, recipientReadBudget, "message metadata")
 }

@@ -195,6 +195,7 @@ func TestRecipientQueryIncompleteEvidencePreservesConfirmedMatches(t *testing.T)
 				page := scanPage{Messages: []Message{scanRecipientMessage("2", "target@example.com")}, Remaining: 3, Last: &ScanPosition{ID: 2, ReceivedUnix: 2}}
 				if failure == "unknown" {
 					page.Messages = append(page.Messages, Message{ID: "1"})
+					page.Remaining = 0
 				}
 				if failure == "missing boundary" {
 					page.Last = nil
@@ -336,11 +337,9 @@ func TestRecipientQuerySearchRetainsMissingAccountDiscoveryFailure(t *testing.T)
 
 func TestRecipientQueryUnifiedSpecialRetainsMissingAccountDiscoveryFailure(t *testing.T) {
 	c, root, events := localReadFixture(t)
-	// Special-mailbox discovery retains the historical all-account selection,
-	// including disabled accounts.
 	c.shared.accounts = []Account{
-		{ID: "ABC", Name: "Work", Enabled: false},
-		{ID: "MISSING", Name: "Missing", Enabled: false},
+		{ID: "ABC", Name: "Work", Enabled: true},
+		{ID: "MISSING", Name: "Missing", Enabled: true},
 	}
 	sql := `insert into mailboxes(ROWID,url,total_count,unread_count) values (5,'imap://ABC/Sent',1,0);
 insert into messages(ROWID,subject,sender,summary,mailbox,date_received,date_sent,read,flagged,deleted,size) values (107,1,1,1,5,1690000000,1690000000,1,0,0,100);`
@@ -354,6 +353,16 @@ insert into messages(ROWID,subject,sender,summary,mailbox,date_received,date_sen
 	}
 	if len(result.FailedMailboxes) != 1 || result.FailedMailboxes[0].Account != "Missing" || result.FailedMailboxes[0].Mailbox != "(mailbox discovery)" || result.FailedMailboxes[0].Error == "" {
 		t.Fatalf("missing account failure=%+v", result.FailedMailboxes)
+	}
+	c.shared.accounts[1].Enabled = false
+	result, err = c.UnifiedRecipientMessages("sent", RecipientQueryRequest{Recipient: "target@example.com"})
+	if err != nil || !result.Complete || len(result.Messages) != 1 || result.Messages[0].ID != "107" || len(result.FailedMailboxes) != 0 {
+		t.Fatalf("enabled-account unified sent=%+v err=%v", result, err)
+	}
+	c.shared.accounts[0].Enabled = false
+	result, err = c.UnifiedRecipientMessagesForAccount("Work", "sent", RecipientQueryRequest{Recipient: "target@example.com"})
+	if err != nil || !result.Complete || len(result.Messages) != 1 || result.Messages[0].ID != "107" || len(result.FailedMailboxes) != 0 {
+		t.Fatalf("named disabled account unified sent=%+v err=%v", result, err)
 	}
 	if events.Load() != 0 {
 		t.Fatalf("special-mailbox discovery dispatched %d Mail events", events.Load())
@@ -417,20 +426,28 @@ func TestRecipientQueryDiscoveryRetainsDistinctNestedMailboxPaths(t *testing.T) 
 	}
 }
 
-func TestRecipientQueryDiscoveryRejectsPhysicalMailboxAliasReplacement(t *testing.T) {
-	c, _, events := localReadFixture(t)
+func TestRecipientQueryDiscoveryReadsPhysicalMailboxesBeforeApplyingAliases(t *testing.T) {
+	c, root, events := localReadFixture(t)
 	c.shared.accounts = []Account{{ID: "ABC", Name: "Work", Enabled: true}}
 	sql := `delete from labels; delete from messages; delete from mailboxes;
 insert into mailboxes(ROWID,url,total_count,unread_count) values
-(1,'imap://ABC/%5BGmail%5D/All%20Mail',1,0),(2,'imap://ABC/Archive',1,0),(3,'imap://ABC/INBOX',0,0);`
+(1,'imap://ABC/%5BGmail%5D/All%20Mail',1,0),(2,'imap://ABC/Archive',1,0),(3,'imap://ABC/INBOX',0,0);
+insert into messages(ROWID,subject,sender,summary,mailbox,date_received,date_sent,read,flagged,deleted,size) values
+(101,1,1,1,1,1690000000,1690000000,1,0,0,100),(103,1,1,1,2,1690000000,1690000000,1,0,0,100);`
 	if out, err := exec.Command("sqlite3", os.Getenv("MAIL_APP_CLI_ENVELOPE_INDEX_PATH"), sql).CombinedOutput(); err != nil {
 		t.Fatalf("alias fixture: %v %s", err, out)
 	}
-	result, err := c.SearchRecipientMessages("Work", "", RecipientQueryRequest{Recipient: "target@example.com"})
-	if err != nil || result.Complete || len(result.Messages) != 0 || len(result.FailedMailboxes) != 1 || result.FailedMailboxes[0].Mailbox != "Archive" || !strings.Contains(result.FailedMailboxes[0].Error, "aliasing") {
-		t.Fatalf("literal Archive silently replaced: result=%+v err=%v", result, err)
+	writeEMLX(t, filepath.Join(root, "ABC", "Archive.mbox", "UUID", "Data", "Messages", "103.emlx"), "To: li@example.com\n\nliteral Archive")
+	request := RecipientQueryRequest{Recipient: "li@example.com"}
+	result, err := c.SearchRecipientMessages("Work", "", request)
+	if err != nil || !result.Complete || len(result.Messages) != 2 || result.Messages[0].ID != "103" || result.Messages[0].Mailbox != "Archive" || result.Messages[1].ID != "101" || result.Messages[1].Mailbox != "[Gmail]/All Mail" {
+		t.Fatalf("discovered result=%+v err=%v", result, err)
 	}
-	if !reflect.DeepEqual(result.SearchedMailboxes, []SearchMailbox{{Account: "Work", Mailbox: "[Gmail]/All Mail"}, {Account: "Work", Mailbox: "INBOX"}}) || events.Load() != 0 {
+	if !reflect.DeepEqual(result.SearchedMailboxes, []SearchMailbox{{Account: "Work", Mailbox: "[Gmail]/All Mail"}, {Account: "Work", Mailbox: "Archive"}, {Account: "Work", Mailbox: "INBOX"}}) {
+		t.Fatalf("physical scopes=%v", result.SearchedMailboxes)
+	}
+	result, err = c.SearchRecipientMessages("Work", "Archive", request)
+	if err != nil || !result.Complete || len(result.Messages) != 1 || result.Messages[0].ID != "101" || events.Load() != 0 {
 		t.Fatalf("physical scopes=%v Mail events=%d", result.SearchedMailboxes, events.Load())
 	}
 }

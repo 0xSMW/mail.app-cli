@@ -18,7 +18,7 @@ type ScanRequest struct {
 	Scopes         []SearchMailbox
 	Query          string
 	Since          string
-	Limit          int // candidates per mailbox and page; zero means unlimited
+	Limit          int // candidates per mailbox and page; zero means unlimited without an exact recipient filter
 	Unread         bool
 	Flagged        bool
 	Recipient      string
@@ -54,7 +54,9 @@ func (m ScanMessage) MarshalJSON() ([]byte, error) {
 
 // ScanCoverage reports one requested mailbox. Remaining counts candidate
 // messages still pending traversal; Exhausted means the traversal reached the
-// end of the mailbox.
+// end of the mailbox. With a recipient filter, RecipientUnknown counts all
+// unresolved observations so far. Inspected and UnknownRecipientIDs describe
+// this page in a cursor scan and the whole traversal in a checkpoint scan.
 type ScanCoverage struct {
 	SearchMailbox
 	Count               int      `json:"count"`
@@ -113,13 +115,17 @@ type scanPage struct {
 	Messages  []Message
 	Remaining int
 	Last      *ScanPosition
+
+	positions         []ScanPosition // raw index positions, in Messages order
+	recipientFailures map[string]error
 }
 
 type scanCursorScope struct {
-	Account string        `json:"account"`
-	Mailbox string        `json:"mailbox"`
-	Done    bool          `json:"done,omitempty"`
-	After   *ScanPosition `json:"after,omitempty"`
+	Account          string        `json:"account"`
+	Mailbox          string        `json:"mailbox"`
+	Done             bool          `json:"done,omitempty"`
+	After            *ScanPosition `json:"after,omitempty"`
+	RecipientUnknown int           `json:"recipientUnknown,omitempty"`
 }
 
 type scanCursor struct {
@@ -133,6 +139,7 @@ type scanCursor struct {
 var ErrInvalidScanCursor = errors.New("invalid scan cursor")
 
 const scanCursorVersion = 1
+const scanRecipientCursorVersion = 2
 
 func uniqueScanScopes(scopes []SearchMailbox) []SearchMailbox {
 	seen := map[SearchMailbox]bool{}
@@ -149,7 +156,6 @@ func uniqueScanScopes(scopes []SearchMailbox) []SearchMailbox {
 // scanRequestFingerprint binds a cursor to the filters it was issued for.
 // The page size is left out so a caller may change --limit between pages.
 func scanRequestFingerprint(req ScanRequest, scopes []SearchMailbox) string {
-	req, _ = normalizeScanRequest(req)
 	data, _ := json.Marshal(struct {
 		Scopes         []SearchMailbox
 		Query          []string
@@ -182,21 +188,27 @@ func decodeScanCursor(value string, req ScanRequest, scopes []SearchMailbox) (sc
 		return scanCursor{}, fmt.Errorf("%w: not a cursor returned by scan", ErrInvalidScanCursor)
 	}
 	var cursor scanCursor
-	if err := json.Unmarshal(data, &cursor); err != nil || cursor.Version != scanCursorVersion {
+	if err := json.Unmarshal(data, &cursor); err != nil ||
+		cursor.Version != scanCursorVersion && (req.Recipient == "" || cursor.Version != scanRecipientCursorVersion) {
 		return scanCursor{}, fmt.Errorf("%w: not a cursor returned by this version of scan", ErrInvalidScanCursor)
 	}
 	if cursor.Request != fresh.Request || len(cursor.Scopes) != len(scopes) {
 		return scanCursor{}, fmt.Errorf("%w: it was issued for different mailboxes or filters; repeat the original scan arguments", ErrInvalidScanCursor)
 	}
 	for i, scope := range scopes {
-		if cursor.Scopes[i].Account != scope.Account || cursor.Scopes[i].Mailbox != scope.Mailbox {
+		s := cursor.Scopes[i]
+		if s.Account != scope.Account || s.Mailbox != scope.Mailbox {
 			return scanCursor{}, fmt.Errorf("%w: it was issued for different mailboxes or filters; repeat the original scan arguments", ErrInvalidScanCursor)
+		}
+		if s.Done && s.After != nil || s.After != nil && s.After.ID <= 0 ||
+			s.RecipientUnknown < 0 || cursor.Version == scanCursorVersion && s.RecipientUnknown > 0 {
+			return scanCursor{}, fmt.Errorf("%w: invalid mailbox traversal state", ErrInvalidScanCursor)
 		}
 	}
 	return cursor, nil
 }
 
-func normalizeScanRequest(req ScanRequest) (ScanRequest, error) {
+func validatedScanRequest(req ScanRequest) (ScanRequest, error) {
 	recipient, err := NormalizeRecipientFilter(req.Recipient)
 	if err != nil {
 		return req, err
@@ -205,69 +217,78 @@ func normalizeScanRequest(req ScanRequest) (ScanRequest, error) {
 	if recipient != "" {
 		req.WithRecipients = true
 	}
-	return req, nil
-}
-
-func ValidateScanRequest(req ScanRequest) error {
-	if _, err := normalizeScanRequest(req); err != nil {
-		return err
-	}
 	if len(req.Scopes) == 0 || req.Limit < 0 || req.Limit == int(^uint(0)>>1) {
-		return fmt.Errorf("scan needs explicit mailboxes and a non-negative limit")
+		return req, fmt.Errorf("scan needs explicit mailboxes and a non-negative limit")
+	}
+	if req.Recipient != "" && req.Limit == 0 {
+		return req, fmt.Errorf("--recipient requires a positive scan --limit")
 	}
 	if _, _, err := parseSinceUnix(req.Since); err != nil {
-		return err
+		return req, err
 	}
 	if strings.TrimSpace(req.Query) != "" && len(searchTerms(req.Query)) == 0 {
-		return fmt.Errorf("query must contain a searchable term")
+		return req, fmt.Errorf("query must contain a searchable term")
 	}
 	for _, scope := range req.Scopes {
 		if strings.TrimSpace(scope.Account) == "" || strings.TrimSpace(scope.Mailbox) == "" {
-			return fmt.Errorf("scan scopes need both account and mailbox")
+			return req, fmt.Errorf("scan scopes need both account and mailbox")
 		}
 	}
-	return validateCheckpointOptions(req)
+	return req, validateCheckpointOptions(req)
+}
+
+func ValidateScanRequest(req ScanRequest) error {
+	_, err := validatedScanRequest(req)
+	return err
 }
 
 func (c *Client) ScanMessages(req ScanRequest) (ScanResult, error) {
-	var err error
-	req, err = normalizeScanRequest(req)
+	req, err := validatedScanRequest(req)
 	if err != nil {
 		return ScanResult{}, err
 	}
-	if err := ValidateScanRequest(req); err != nil {
-		return ScanResult{}, err
+	client := c
+	if req.Recipient != "" {
+		client = c.withRecipientQueryPhysicalScopes(nil)
 	}
-	return scanMessages(req, func(scope SearchMailbox, limit int, after *ScanPosition) (scanPage, error) {
-		if err := c.Done(); err != nil {
+	return scanValidatedMessages(req, func(scope SearchMailbox, limit int, after *ScanPosition) (scanPage, error) {
+		if err := client.Done(); err != nil {
 			return scanPage{}, err
 		}
 		// Legacy JXA list/search fallbacks can skip inaccessible messages or
 		// cap the mailbox enumeration. They cannot prove complete coverage.
-		mbox, ok, err := c.resolveIndexMailbox(scope.Account, scope.Mailbox)
+		mbox, ok, err := client.resolveIndexMailbox(scope.Account, scope.Mailbox)
 		if err != nil {
 			return scanPage{}, err
 		}
 		if !ok {
 			return scanPage{}, fmt.Errorf("mailbox unavailable in Envelope Index: %s/%s; check mailbox name and Full Disk Access", scope.Account, scope.Mailbox)
 		}
-		page, err := c.scanMessagesFromIndex(scope.Account, mbox, req, limit, after)
-		if err == nil && req.WithRecipients {
-			page.Messages = c.enrichMessagesWithRecipients(scope.Account, scope.Mailbox, page.Messages, req.Recipient)
+		page, err := client.scanMessagesFromIndex(scope.Account, mbox, req, limit, after)
+		if err != nil {
+			return scanPage{}, err
 		}
-		return page, err
+		if req.WithRecipients {
+			page.Messages, page.recipientFailures = client.enrichMessagesWithRecipientFailures(scope.Account, scope.Mailbox, page.Messages, req.Recipient)
+		}
+		if recipientQueryPhysicalMailbox(client.Context(), scope.Account, scope.Mailbox) {
+			if _, _, err := client.resolveIndexMailbox(scope.Account, scope.Mailbox); err != nil {
+				return scanPage{}, err
+			}
+		}
+		return page, nil
 	})
 }
 
 func scanMessages(req ScanRequest, read func(SearchMailbox, int, *ScanPosition) (scanPage, error)) (ScanResult, error) {
-	var err error
-	req, err = normalizeScanRequest(req)
+	req, err := validatedScanRequest(req)
 	if err != nil {
 		return ScanResult{}, err
 	}
-	if err := ValidateScanRequest(req); err != nil {
-		return ScanResult{}, err
-	}
+	return scanValidatedMessages(req, read)
+}
+
+func scanValidatedMessages(req ScanRequest, read func(SearchMailbox, int, *ScanPosition) (scanPage, error)) (ScanResult, error) {
 	if req.Checkpoint != "" {
 		return scanCheckpointMessages(req, read)
 	}
@@ -285,69 +306,33 @@ func scanPageMessages(req ScanRequest, read func(SearchMailbox, int, *ScanPositi
 	unfinished := false
 	for i, scope := range scopes {
 		state := &cursor.Scopes[i]
-		coverage := ScanCoverage{SearchMailbox: scope}
-		if state.Done {
-			// An earlier page already reached the end of this mailbox.
-			coverage.Exhausted = true
-			result.Coverage = append(result.Coverage, coverage)
-			continue
+		coverage := ScanCoverage{SearchMailbox: scope, Exhausted: state.Done}
+		var messages []Message
+		if !state.Done {
+			page, err := read(scope, req.Limit, state.After)
+			messages = advanceScanPage(page, err, req.Recipient, state, &coverage)
 		}
-		page, err := read(scope, req.Limit, state.After)
-		if err != nil {
-			// The position is kept, so the next page retries this mailbox.
-			coverage.Error = err.Error()
-			result.Complete = false
-			unfinished = true
-		} else {
-			candidateCount := len(page.Messages)
-			if req.Recipient != "" {
-				coverage.Inspected = candidateCount
-				matches := make([]Message, 0, candidateCount)
-				for _, message := range page.Messages {
-					matched, known := MatchRecipient(message, req.Recipient)
-					if matched {
-						matches = append(matches, message)
-					}
-					if !known {
-						coverage.RecipientUnknown++
-						coverage.UnknownRecipientIDs = append(coverage.UnknownRecipientIDs, message.ID)
-					}
-				}
-				page.Messages = matches
-			}
-			coverage.Count = len(page.Messages)
-			coverage.Remaining = page.Remaining
-			coverage.Exhausted = page.Remaining == 0
-			coverage.Truncated = !coverage.Exhausted
-			if coverage.RecipientUnknown > 0 {
-				// Keep the original boundary: every candidate on this page is
-				// pending until recipient evidence can establish membership.
-				coverage.Error = fmt.Sprintf("recipient match unavailable for %d candidate messages; retry this page", coverage.RecipientUnknown)
-				coverage.Remaining += candidateCount
-				coverage.Exhausted, coverage.Truncated = false, false
-				result.Complete, unfinished = false, true
-			} else if coverage.Exhausted {
-				state.Done, state.After = true, nil
-			} else {
-				state.After = page.Last
-				result.Complete = false
-				unfinished = true
-			}
-			for _, message := range page.Messages {
-				key := scope.Account + "\x00" + message.ID
-				if index, found := seenMessages[key]; found {
-					result.Messages[index].Mailboxes = append(result.Messages[index].Mailboxes, scope.Mailbox)
-					if req.WithRecipients {
-						mergeRecipientEvidence(&result.Messages[index].Message, message)
-					}
-				} else {
-					message.Account, message.Mailbox = scope.Account, scope.Mailbox
-					seenMessages[key] = len(result.Messages)
-					result.Messages = append(result.Messages, ScanMessage{Message: message, Mailboxes: []string{scope.Mailbox}})
-				}
-			}
+		coverage.RecipientUnknown = state.RecipientUnknown
+		if coverage.RecipientUnknown > 0 {
+			// Older readers would ignore the count and claim complete coverage.
+			cursor.Version = scanRecipientCursorVersion
 		}
+		unfinished = unfinished || !state.Done
+		result.Complete = result.Complete && state.Done && coverage.RecipientUnknown == 0
 		result.Coverage = append(result.Coverage, coverage)
+		for _, message := range messages {
+			key := scope.Account + "\x00" + message.ID
+			if index, found := seenMessages[key]; found {
+				result.Messages[index].Mailboxes = append(result.Messages[index].Mailboxes, scope.Mailbox)
+				if req.WithRecipients {
+					mergeRecipientEvidence(&result.Messages[index].Message, message)
+				}
+			} else {
+				message.Account, message.Mailbox = scope.Account, scope.Mailbox
+				seenMessages[key] = len(result.Messages)
+				result.Messages = append(result.Messages, ScanMessage{Message: message, Mailboxes: []string{scope.Mailbox}})
+			}
+		}
 	}
 	if unfinished {
 		result.NextCursor = encodeScanCursor(cursor)
@@ -356,4 +341,72 @@ func scanPageMessages(req ScanRequest, read func(SearchMailbox, int, *ScanPositi
 	result.EndedAt = time.Now().Format(time.RFC3339Nano)
 	updateScanRecipientCoverage(&result, req.WithRecipients)
 	return result, nil
+}
+
+func advanceScanPage(page scanPage, readErr error, recipient string, state *scanCursorScope, coverage *ScanCoverage) []Message {
+	if readErr != nil {
+		coverage.Error = readErr.Error()
+		return nil
+	}
+	if page.Remaining < 0 || page.Remaining > 0 && !scanPositionAdvances(state.After, page.Last) {
+		coverage.Error = "mailbox candidate traversal did not advance"
+		return nil
+	}
+	messages := page.Messages
+	if recipient != "" {
+		messages = filterScanRecipientPage(page, recipient, state, coverage)
+	} else {
+		coverage.Remaining = page.Remaining
+		state.After = page.Last
+	}
+	coverage.Count = len(messages)
+	coverage.Exhausted = coverage.Remaining == 0
+	coverage.Truncated = !coverage.Exhausted && coverage.Error == ""
+	if coverage.Exhausted {
+		state.Done, state.After = true, nil
+	}
+	return messages
+}
+
+func scanPositionAdvances(after, last *ScanPosition) bool {
+	return last != nil && last.ID > 0 && (after == nil ||
+		last.ReceivedUnix < after.ReceivedUnix || last.ReceivedUnix == after.ReceivedUnix && last.ID < after.ID)
+}
+
+func filterScanRecipientPage(page scanPage, recipient string, state *scanCursorScope, coverage *ScanCoverage) []Message {
+	var matches []Message
+	var unknown []string
+	inspected := len(page.Messages)
+	last := page.Last
+	for i, message := range page.Messages {
+		matched, known := MatchRecipient(message, recipient)
+		if matched {
+			matches = append(matches, message)
+		}
+		if known {
+			continue
+		}
+		if err := page.recipientFailures[message.ID]; err != nil {
+			// Commit only the prefix that can be accounted for. The first
+			// interrupted candidate and every older row stay pending.
+			coverage.Error = fmt.Sprintf("recipient lookup interrupted at candidate %s: %v; retry the remaining candidates", message.ID, err)
+			last = nil
+			inspected = i
+			if i > 0 && len(page.positions) == len(page.Messages) && scanPositionAdvances(state.After, &page.positions[i-1]) {
+				last = &page.positions[i-1]
+			} else {
+				inspected, matches, unknown = 0, nil, nil
+			}
+			break
+		}
+		unknown = append(unknown, message.ID)
+	}
+	if last != nil {
+		state.After = last
+	}
+	coverage.Inspected = inspected
+	coverage.Remaining = page.Remaining + len(page.Messages) - inspected
+	coverage.UnknownRecipientIDs = unknown
+	state.RecipientUnknown += len(unknown)
+	return matches
 }

@@ -57,7 +57,7 @@ type Message struct {
 	BccRecipients   []string        `json:"bccRecipients"`
 	DeliveredTo     []string        `json:"deliveredTo,omitempty"`
 	OriginalTo      []string        `json:"originalTo,omitempty"`
-	RecipientStatus RecipientStatus `json:"recipientStatus"`
+	RecipientStatus RecipientStatus `json:"recipientStatus,omitzero"`
 }
 
 // MarshalJSON keeps recipient lists and inspected link inventories as arrays
@@ -65,7 +65,10 @@ type Message struct {
 func (m Message) MarshalJSON() ([]byte, error) {
 	type plain Message
 	p := plain(m)
-	p.RecipientStatus = m.RecipientStatus.withDefaults()
+	// Keep pre-inspection messages stable for checksummed checkpoints.
+	if p.RecipientStatus != (RecipientStatus{}) {
+		p.RecipientStatus = p.RecipientStatus.withDefaults()
+	}
 	if p.ToRecipients == nil {
 		p.ToRecipients = []string{}
 	}

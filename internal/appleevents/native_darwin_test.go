@@ -10,9 +10,23 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestNativeReplyDescriptorLimitBeforeDecode(t *testing.T) {
+	for _, v := range []Value{String(strings.Repeat("é", 1024)), List(String(strings.Repeat("é", 1024)))} {
+		reply, err := nativeCallWithReplyLimit(context.Background(), v, false, 0, 256)
+		if err != nil || !reply.Failed || reply.Value.Kind != "" || !strings.Contains(reply.Message, "descriptor exceeds 256 bytes") {
+			t.Fatalf("oversized %s descriptor crossed the bridge: %+v, %v", v.Kind, reply, err)
+		}
+		reply, err = nativeCallWithReplyLimit(context.Background(), v, false, 0, 4096)
+		if err != nil || reply.Failed || !reflect.DeepEqual(reply.Value, v) {
+			t.Fatalf("bounded %s descriptor did not round-trip: %+v, %v", v.Kind, reply, err)
+		}
+	}
+}
 
 func TestNativeDescriptorRoundTrip(t *testing.T) {
 	if !Available() {

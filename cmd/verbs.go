@@ -18,16 +18,9 @@ import (
 
 // listUnified lists an inbox-style view: one account when in scope,
 // otherwise all enabled accounts merged.
-func (a *application) listUnified(kind string, limit, offset int, withContent, withRecipients bool, recipientFilter ...string) error {
-	var filter string
-	if len(recipientFilter) > 0 {
-		filter = recipientFilter[0]
-	}
-	recipient, err := normalizeRecipientFilter(filter)
-	if err != nil {
-		return err
-	}
+func (a *application) listUnified(kind string, limit, offset int, withContent, withRecipients bool, recipient string) error {
 	var messages []mail.Message
+	var err error
 	meta := map[string]any{"view": kind}
 	scoped := unifiedListingScoped(a.resolved)
 	if scoped {
@@ -35,33 +28,43 @@ func (a *application) listUnified(kind string, limit, offset int, withContent, w
 		if accountErr != nil {
 			return accountErr
 		}
+		meta["account"] = account
+		unreadOnly, flaggedOnly := scopedUnifiedFilters(kind)
+		if recipient != "" {
+			req := mail.RecipientQueryRequest{Recipient: recipient, Limit: limit, Offset: offset, Unread: unreadOnly, Flagged: flaggedOnly, WithContent: withContent}
+			var result mail.SearchResult
+			if a.resolved.Mailbox.Source == config.SourceDefault {
+				result, err = a.mailClient.UnifiedRecipientMessagesForAccount(account, kind, req)
+				if len(result.SearchedMailboxes) == 1 {
+					meta["mailbox"] = result.SearchedMailboxes[0].Mailbox
+				}
+			} else {
+				mailbox := a.mailboxInScope()
+				req.Scopes = []mail.SearchMailbox{{Account: account, Mailbox: mailbox}}
+				result, err = a.mailClient.RecipientMessages(req)
+				meta["mailbox"] = mailbox
+			}
+			if err != nil {
+				return fmt.Errorf("list %s: %w", kind, err)
+			}
+			return a.writeRecipientListing(result, fmt.Sprintf("%s in %s", plural(len(result.Messages), "message"), kind), meta, false)
+		}
 		mailbox, mailboxErr := a.unifiedMailboxForAccount(account, kind)
 		if mailboxErr != nil {
 			return mailboxErr
 		}
-		unreadOnly, flaggedOnly := scopedUnifiedFilters(kind)
-		if recipient != "" {
-			result, err := a.mailClient.RecipientMessages(mail.RecipientQueryRequest{Scopes: []mail.SearchMailbox{{Account: account, Mailbox: mailbox}}, Recipient: recipient, Limit: limit, Offset: offset, Unread: unreadOnly, Flagged: flaggedOnly, WithContent: withContent})
-			if err != nil {
-				return fmt.Errorf("list %s: %w", kind, err)
-			}
-			meta["account"], meta["mailbox"] = account, mailbox
-			return a.writeRecipientListing(result, fmt.Sprintf("%s in %s", plural(len(result.Messages), "message"), kind), meta, false)
-		}
 		messages, err = a.mailClient.GetMessagesJSON(account, mailbox, limit, offset, unreadOnly, flaggedOnly, withContent, "")
-		meta["account"] = account
 		meta["mailbox"] = mailbox
 	} else {
+		meta["account"] = "all"
 		if recipient != "" {
 			result, err := a.mailClient.UnifiedRecipientMessages(kind, mail.RecipientQueryRequest{Recipient: recipient, Limit: limit, Offset: offset, WithContent: withContent})
 			if err != nil {
 				return fmt.Errorf("list %s: %w", kind, err)
 			}
-			meta["account"] = "all"
 			return a.writeRecipientListing(result, fmt.Sprintf("%s in %s", plural(len(result.Messages), "message"), kind), meta, true)
 		}
 		messages, err = a.mailClient.GetUnifiedMessagesJSON(kind, limit, offset, withContent)
-		meta["account"] = "all"
 	}
 	if err != nil {
 		return fmt.Errorf("list %s: %w", kind, err)
@@ -159,7 +162,7 @@ func (a *application) showMessage(id string, metadataOnly, allLinks bool) error 
 				return clierr.New(clierr.CodeNotFound, "message not found: "+ref.ID)
 			}
 		}
-		enriched := a.mailClient.EnrichMessagesWithRecipients(ref.Account, ref.Mailbox, []mail.Message{*message})
+		enriched := a.mailClient.EnrichMessagesWithDiskRecipients(ref.Account, ref.Mailbox, []mail.Message{*message})
 		message = &enriched[0]
 		message.Content = ""
 		message.Links, message.LinkStatus, message.Unsubscribe = nil, nil, nil
@@ -248,7 +251,7 @@ func (a *application) buildVerbsCommands() {
 			annotationAgentNotes: "Newest first. Without --account this merges every enabled account's INBOX. IDs feed show, seen, flag, archive, delete, and move.",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			recipient, err := normalizeRecipientFilter(verbRecipient, cmd)
+			recipient, err := validateRecipientFilter(verbRecipient, cmd)
 			if err != nil {
 				return err
 			}
@@ -263,7 +266,7 @@ func (a *application) buildVerbsCommands() {
 		Use:   "unread",
 		Short: "List unread inbox messages",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			recipient, err := normalizeRecipientFilter(verbRecipient, cmd)
+			recipient, err := validateRecipientFilter(verbRecipient, cmd)
 			if err != nil {
 				return err
 			}
@@ -275,7 +278,7 @@ func (a *application) buildVerbsCommands() {
 		Short: "Show a message with its body",
 		Args:  cobra.ExactArgs(1),
 		Annotations: map[string]string{
-			annotationAgentNotes: "The mailbox is found through the Envelope Index; pass --account and --mailbox only when you know better. The body is read from Mail.app's message file and contentSource says where it came from. JSON includes links, linkStatus, and unsubscribe metadata. --links prints every destination in the human view. --metadata-only skips the body. Use links for discovery without Mail body rendering. Reading links never opens URLs or unsubscribes.",
+			annotationAgentNotes: "The mailbox is found through the Envelope Index; pass --account and --mailbox only when you know better. The body is read from Mail.app's message file and contentSource says where it came from. JSON includes links, linkStatus, and unsubscribe metadata. --links prints every destination in the human view. --metadata-only skips body extraction and reads recipient headers from local Mail data. Use links for discovery without Mail body rendering. Reading links never opens URLs or unsubscribes.",
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := a.mailClient.SetBodySource(verbBodySource); err != nil {
@@ -320,7 +323,7 @@ func (a *application) buildVerbsCommands() {
 	a.inboxCmd.Flags().BoolVarP(&verbUnread, "unread", "u", false, "Only unread messages")
 	a.showCmd.Flags().StringVar(&verbBodySource, "body-source", mail.BodySourceDisk, bodySourceUsage)
 	a.showCmd.Flags().BoolVar(&verbBodyAlternatives, "body-alternatives", false, "Include extracted text from MIME alternatives alongside body diagnostics")
-	a.showCmd.Flags().BoolVar(&verbMetadataOnly, "metadata-only", false, "Read envelope and recipient headers without fetching the body")
+	a.showCmd.Flags().BoolVar(&verbMetadataOnly, "metadata-only", false, "Read the envelope and local recipient headers without fetching the body")
 	a.showCmd.Flags().BoolVar(&verbLinks, "links", false, "Print all extracted link labels and full destinations in the human view")
 
 	a.moveCmd.Flags().StringVar(&verbMoveTo, "to", "", "Target mailbox (required)")
