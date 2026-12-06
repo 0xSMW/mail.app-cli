@@ -11,8 +11,8 @@ type verificationMailboxKey struct{ account, mailbox string }
 type identityVerificationScope struct {
 	key        verificationMailboxKey
 	identities []StableIdentity
-	literal    bool // Preserve a pinned physical path without mailbox aliases.
-	strict     bool // Reject multiple physical candidates instead of choosing one.
+	literal    *deleteIndexMailbox // A pinned physical path without aliases.
+	strict     bool                // Reject multiple physical candidates instead of choosing one.
 }
 
 type identityVerificationResult struct {
@@ -34,6 +34,10 @@ func (c *Client) getIdentitySnapshotForVerification(scopes []identityVerificatio
 			results[scope.key] = identityVerificationResult{err: err}
 			continue
 		}
+		if scope.literal != nil && scope.literal.AccountID != "" && scope.literal.AccountID != account.ID {
+			results[scope.key] = identityVerificationResult{err: fmt.Errorf("Mail account changed during verification")}
+			continue
+		}
 		conditions, err := indexIdentityConditions(scope.identities)
 		if err != nil {
 			results[scope.key] = identityVerificationResult{err: err}
@@ -47,8 +51,8 @@ func (c *Client) getIdentitySnapshotForVerification(scopes []identityVerificatio
 		queried = append(queried, scope)
 		name := fmt.Sprintf("verification_mailbox_%d", index)
 		mailboxSelect := verificationMailboxSelect(account.ID, scope.key.mailbox)
-		if scope.literal {
-			mailboxSelect = literalVerificationMailboxSelect(account.ID, scope.key.mailbox)
+		if scope.literal != nil {
+			mailboxSelect = literalVerificationMailboxSelect(account.ID, scope.literal.Path)
 		} else if scope.strict {
 			mailboxSelect = strictVerificationMailboxSelect(account.ID, scope.key.mailbox)
 		}
@@ -179,7 +183,7 @@ func (c *Client) matchVerificationSnapshot(scope identityVerificationScope, mail
 			actual, read := enriched[row.ID]
 			if !read {
 				var err error
-				if scope.literal {
+				if scope.literal != nil {
 					actual, err = c.getLiteralMessageDetailsForVerification(scope.key.account, scope.key.mailbox, row.ID)
 				} else {
 					actual, err = c.GetMessageDetailsForVerificationJSON(scope.key.account, scope.key.mailbox, row.ID)
@@ -238,7 +242,7 @@ func verificationMailboxSelect(accountID, mailbox string) string {
 	return indexMailboxSelect(accountID, mailbox, false)
 }
 
-// Literal scopes are already canonical physical paths obtained from Mail.
+// Literal scopes use the exact account-relative physical path.
 // Reject duplicate rows and never broaden an absent path to a leaf or alias.
 func literalVerificationMailboxSelect(accountID, mailbox string) string {
 	forms := escapeMailboxURLPathForms(mailbox)

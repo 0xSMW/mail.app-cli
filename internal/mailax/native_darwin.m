@@ -520,7 +520,7 @@ char *mail_ax_call(const char *input, uintptr_t *handle, int *attempted) {
                     else if ([op isEqual:@"archive"]) { Guard(s); s.archive = ArchiveControl(s); reply = @{}; }
                     else if ([op isEqual:@"select"]) {
                         BOOL found=SelectStep(s,request[@"subject"]);
-                        reply = @{@"value":@(found),@"exhausted":@(s.scrollFinished && !found)};
+                        reply = @{@"value":@(found),@"exhausted":(s.scrollFinished && !found) ? @YES : @NO};
                     } else if ([op isEqual:@"press"]) {
                         Guard(s);
                         id archive = ArchiveControl(s);

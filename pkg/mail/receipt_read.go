@@ -39,6 +39,7 @@ func ReadRelocationReceipt(path string) (BatchResult, error) {
 		order := []string{}
 		items := map[string]BatchItem{}
 		pendingReads := map[string]bool{}
+		markedBeforeRelocation := map[string]bool{}
 		for scanner.Scan() {
 			if len(bytes.TrimSpace(scanner.Bytes())) == 0 {
 				continue
@@ -73,8 +74,19 @@ func ReadRelocationReceipt(path string) (BatchResult, error) {
 				switch event.Event {
 				case "mark_read_started":
 					pendingReads[key] = true
-				case "mark_read_succeeded", "mark_read_failed":
+					delete(markedBeforeRelocation, key)
+				case "mark_read_succeeded":
 					delete(pendingReads, key)
+					markedBeforeRelocation[key] = true
+				case "mark_read_failed":
+					delete(markedBeforeRelocation, key)
+					if event.Item.Status == "unknown" {
+						pendingReads[key] = true
+					} else {
+						delete(pendingReads, key)
+					}
+				case "mutation_started", "mutation_succeeded", "mutation_unknown", "mutation_failed":
+					delete(markedBeforeRelocation, key)
 				}
 				if _, ok := items[key]; !ok {
 					order = append(order, key)
@@ -85,14 +97,25 @@ func ReadRelocationReceipt(path string) (BatchResult, error) {
 		if err := scanner.Err(); err != nil {
 			return result, fmt.Errorf("read journal: %w", err)
 		}
-		if len(pendingReads) > 0 {
-			return result, fmt.Errorf("journal contains an uncertain mark-read phase; inspect source read state before reconciliation (no relocation is inferred)")
-		}
-		if len(result.Items) == 0 {
+		reconstructed := len(result.Items) == 0
+		if reconstructed {
 			for _, key := range order {
 				result.Items = append(result.Items, items[key])
 			}
-			for _, item := range result.Items {
+		}
+		for i := range result.Items {
+			item := &result.Items[i]
+			key := item.Account + "\x00" + item.ID
+			if pendingReads[key] {
+				item.Status, item.UnknownPhase = "unknown", "mark_read"
+				delete(pendingReads, key)
+			} else if markedBeforeRelocation[key] && item.Status == "unknown" && item.UnknownPhase == "" {
+				// An older terminal receipt can report a mark journal sync
+				// failure after appending mark_read_succeeded. Relocation
+				// still requires a separate mutation phase record.
+				item.UnknownPhase = "mark_read"
+			}
+			if reconstructed {
 				switch item.Status {
 				case "succeeded":
 					result.Attempted++
@@ -105,6 +128,17 @@ func ReadRelocationReceipt(path string) (BatchResult, error) {
 				}
 			}
 		}
+		for _, key := range order {
+			if !pendingReads[key] {
+				continue
+			}
+			// A phase append can outlast a failed sync. The terminal
+			// result may omit the item, so retain the durable phase entry.
+			item := items[key]
+			item.Status, item.UnknownPhase = "unknown", "mark_read"
+			result.Items = append(result.Items, item)
+			result.Failed++
+		}
 	}
 	if result.DryRun {
 		return result, fmt.Errorf("a dry-run receipt has no applied relocation to reconcile")
@@ -116,7 +150,12 @@ func ReadRelocationReceipt(path string) (BatchResult, error) {
 		return result, fmt.Errorf("receipt contains no message identities")
 	}
 	eligible := 0
+	pendingMark := false
 	for _, item := range result.Items {
+		if item.uncertainMarkRead() {
+			pendingMark = true
+			continue
+		}
 		if item.Status == "skipped" && item.MarkReadOnSkip && item.MarkedRead {
 			if item.Account == "" || item.SourceMailbox == "" || item.ID == "" {
 				return result, fmt.Errorf("skipped read item lacks account, mailbox or ID")
@@ -135,6 +174,9 @@ func ReadRelocationReceipt(path string) (BatchResult, error) {
 		eligible++
 	}
 	if eligible == 0 {
+		if pendingMark {
+			return result, fmt.Errorf("receipt contains an %s", uncertainMarkReadDetail)
+		}
 		return result, fmt.Errorf("receipt contains no applied or uncertain identities to reconcile")
 	}
 	return result, nil

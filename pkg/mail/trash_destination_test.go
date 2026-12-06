@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/0xSMW/mail.app-cli/v3/internal/appleevents"
+	"github.com/0xSMW/mail.app-cli/v3/internal/mailindex"
 )
 
 func nativeTrashFixture(t *testing.T) (*nativeReadFixture, *Client) {
@@ -40,6 +41,88 @@ func TestResolveTrashMailboxUsesSpecialAccountOwnedPhysicalPath(t *testing.T) {
 		if event.ID != "getd" {
 			t.Fatalf("resolution wrote to Mail: %+v", event)
 		}
+	}
+}
+
+func TestDeleteIndexScopeDistinguishesAccountRootFromSameNamedFolder(t *testing.T) {
+	f, client := nativeTrashFixture(t)
+	account := fixtureRef("mact", "a")
+	routes := fixtureRef("mbxp", "provider")
+	f.properties["mbxp:trash"]["pnam"] = appleevents.String("Trash")
+	f.properties["mbxp:trash"]["mbxc"] = routes
+	f.properties["mbxp:provider"] = map[string]appleevents.Value{
+		"pnam": appleevents.String("[Gmail]"), "mact": account, "mbxc": account,
+	}
+	const pinned = "Personal/[Gmail]/Trash"
+	// Mail lists the special Trash directly under the account, even though
+	// its container chain still includes the Gmail namespace.
+	got, err := client.deleteIndexScope("Personal", pinned)
+	if err != nil || got != (deleteIndexMailbox{Path: "[Gmail]/Trash", AccountID: "a"}) {
+		t.Fatalf("account-rooted mailbox=%+v err=%v", got, err)
+	}
+	folder := fixtureRef("mbxp", "same-name")
+	decoyProvider := fixtureRef("mbxp", "decoy-provider")
+	decoy := fixtureRef("mbxp", "decoy")
+	f.properties["mbxp:same-name"] = map[string]appleevents.Value{"pnam": appleevents.String("Personal"), "mact": account}
+	f.properties["mbxp:decoy-provider"] = map[string]appleevents.Value{"pnam": appleevents.String("[Gmail]"), "mact": account, "mbxc": folder}
+	f.properties["mbxp:decoy"] = map[string]appleevents.Value{"pnam": appleevents.String("Trash"), "mact": account, "mbxc": decoyProvider}
+	f.boxes["mact:a"] = append(f.boxes["mact:a"], folder)
+	f.boxes["mbxp:same-name"] = []appleevents.Value{decoyProvider}
+	f.boxes["mbxp:decoy-provider"] = []appleevents.Value{decoy}
+	if _, err := client.deleteIndexScope("Personal", pinned); err == nil || !strings.Contains(err.Error(), "multiple physical index paths") {
+		t.Fatalf("accepted two paths with the same Mail spelling: %v", err)
+	}
+	f.boxes["mact:a"] = []appleevents.Value{folder}
+	got, err = client.deleteIndexScope("Personal", pinned)
+	if err != nil || got != (deleteIndexMailbox{Path: pinned, AccountID: "a"}) {
+		t.Fatalf("literal folder path=%+v err=%v", got, err)
+	}
+	f.properties["mbxp:decoy"]["pnam"] = appleevents.String("[Gmail]/Trash")
+	f.properties["mbxp:decoy"]["mbxc"] = folder
+	f.boxes["mbxp:same-name"] = []appleevents.Value{decoy}
+	if _, err := client.deleteIndexScope("Personal", pinned); err == nil || !strings.Contains(err.Error(), "path separator") {
+		t.Fatalf("slash in a mailbox name was treated like a hierarchy: %v", err)
+	}
+	for _, event := range f.events {
+		if event.ID != "getd" {
+			t.Fatalf("verification scope resolution wrote to Mail: %+v", event)
+		}
+	}
+}
+
+func TestDeleteVerificationRejectsCanonicallyEquivalentLiveTrashHierarchies(t *testing.T) {
+	if !mailindex.Available() {
+		t.Skip("embedded SQLite unavailable")
+	}
+	t.Setenv("MAIL_APP_CLI_AUTOMATION_LOCK_PATH", filepath.Join(t.TempDir(), "automation.lock"))
+	f, client := nativeTrashFixture(t)
+	account := fixtureRef("mact", "a")
+	trash, decoy := fixtureRef("mbxp", "trash"), fixtureRef("mbxp", "decoy")
+	parent, decoyParent := fixtureRef("mbxp", "parent"), fixtureRef("mbxp", "decoy-parent")
+	const pinned = "Personal/Caf\u00e9/Trash"
+	f.properties["mbxp:trash"]["pnam"] = appleevents.String("Trash")
+	f.properties["mbxp:trash"]["mbxc"] = parent
+	f.properties["mbxp:parent"] = map[string]appleevents.Value{"pnam": appleevents.String("Caf\u00e9"), "mact": account, "mbxc": account}
+	f.properties["mbxp:decoy-parent"] = map[string]appleevents.Value{"pnam": appleevents.String("Cafe\u0301"), "mact": account, "mbxc": account}
+	f.properties["mbxp:decoy"] = map[string]appleevents.Value{"pnam": appleevents.String("Trash"), "mact": account, "mbxc": decoyParent}
+	f.boxes["mbxp:parent"] = []appleevents.Value{trash}
+	f.boxes["mbxp:decoy-parent"] = []appleevents.Value{decoy}
+	f.boxes["mact:a"] = append(f.boxes["mact:a"], parent)
+	// Mail can enumerate the same physical Trash both directly and under its parent.
+	scope, err := client.deleteIndexScope("Personal", pinned)
+	if err != nil || scope != (deleteIndexMailbox{Path: "Caf\u00e9/Trash", AccountID: "a"}) {
+		t.Fatalf("duplicate references to one mailbox: scope=%+v err=%v", scope, err)
+	}
+	f.boxes["mact:a"] = append(f.boxes["mact:a"], decoyParent)
+	snapshotSQLiteFixture(t, `
+insert into mailboxes(rowid,url) values (1,'imap://a/INBOX'),(2,'imap://a/Caf%C3%A9/Trash');
+insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0);`)
+	t.Setenv("MAIL_APP_CLI_ENVELOPE_INDEX_PATH", os.Getenv("SNAPSHOT_SQLITE_DATABASE"))
+	client.PrimeAccounts([]Account{{ID: "a", Name: "Personal"}})
+	items := []BatchItem{{ID: "101", Account: "Personal", SourceMailbox: "INBOX", TargetMailbox: pinned, Identity: snapshotTestIdentity(), Status: "succeeded"}}
+	verifyMutationRelocations(client, BatchOptions{Action: "delete", readOnlyVerification: true}, items, []time.Duration{0})
+	if got := items[0]; got.VerifyStatus != "applied_destination_unverified" || !strings.Contains(got.VerifyError, "multiple physical index paths") {
+		t.Fatalf("ambiguous live Trash hierarchy: status=%s error=%q", got.VerifyStatus, got.VerifyError)
 	}
 }
 
@@ -118,6 +201,25 @@ failed=false; try { trashPathForAccount(mail,account) } catch(e) {failed=true} i
 const flat = {name:()=> '[Gmail]/Corbeille',container:()=>null,account:()=>owner};
 mail.trashMailbox=()=>({mailboxes:()=>[trash,flat]});
 failed=false; try { trashPathForAccount(mail,account) } catch(e) {failed=true} if(!failed) throw new Error('accepted distinct physical paths with same joined spelling');
+const accountRoot = {name:()=> 'Work',id:()=> 'a',container:()=>null};
+parent.container=()=>accountRoot;
+const scoped = deleteIndexMailboxScope(account,'Work/[Gmail]/Corbeille');
+if (scoped.path !== '[Gmail]/Corbeille' || scoped.accountId !== 'a') throw new Error('misidentified the account root');
+const folderRoot = {name:()=> 'Work',container:()=>null,account:()=>owner};
+const decoyProvider = {name:()=> '[Gmail]',container:()=>folderRoot,account:()=>owner};
+const decoy = {name:()=> 'Corbeille',container:()=>decoyProvider,account:()=>owner,mailboxes:()=>[]};
+decoyProvider.mailboxes=()=>[decoy];
+folderRoot.mailboxes=()=>[decoyProvider];
+account.mailboxes=()=>[parent,inbox,folderRoot];
+failed=false; try { deleteIndexMailboxScope(account,'Work/[Gmail]/Corbeille') } catch(e) {failed=true} if(!failed) throw new Error('accepted ambiguous scoped paths');
+account.mailboxes=()=>[folderRoot,inbox];
+decoy.name=()=> '[Gmail]/Corbeille';
+decoy.container=()=>folderRoot;
+folderRoot.mailboxes=()=>[decoy];
+failed=false; try { deleteIndexMailboxScope(account,'Work/[Gmail]/Corbeille') } catch(e) {failed=true} if(!failed) throw new Error('treated a slash in a mailbox name as a hierarchy');
+account.mailboxes=()=>[parent,inbox];
+parent.container=()=>folderRoot;
+if (deleteIndexMailboxScope(account,'Work/[Gmail]/Corbeille').path !== 'Work/[Gmail]/Corbeille') throw new Error('stripped a physical folder');
 trash.container=()=>trash;
 failed=false; try { trashCanonicalPath(trash,'a') } catch(e) {failed=true} if(!failed) throw new Error('accepted parent cycle');
 `
@@ -239,6 +341,83 @@ insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) v
 	}
 	if got.Items[0].Observed == nil || len(got.Items[0].Observed.DestinationIDs) != 1 || got.Items[0].Observed.DestinationIDs[0] != "205" || got.Items[0].Observed.SourcePresent {
 		t.Fatalf("bad destination evidence: %+v", got.Items[0])
+	}
+}
+
+func TestReconcileDeleteWithAccountQualifiedMailPaths(t *testing.T) {
+	const source = "Work/[Gmail]/Spam"
+	const trash = "Work/[Gmail]/Trash"
+	for _, tc := range []struct {
+		name, indexedTrash, fixture, want, accountID string
+		failMapping                                  bool
+	}{
+		{
+			name: "matches account-relative paths and ignores same-named folders", indexedTrash: "[Gmail]/Trash",
+			fixture: `insert into mailboxes(rowid,url) values (3,'imap://ABC/Custom/Trash'),(4,'imap://DEF/%5BGmail%5D/Trash');
+insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0),(206,3,1,1,1787961600,42,1,0),(207,4,1,1,1787961600,42,1,0);`,
+			want: "confirmed_destination",
+		},
+		{
+			name: "source copy is still detected", indexedTrash: "[Gmail]/Trash",
+			fixture: `insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0),(206,1,1,1,1787961600,42,1,0);`,
+			want:    "present_in_source",
+		},
+		{
+			name: "a real folder named like the account is preserved", indexedTrash: trash,
+			fixture: `insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0);`,
+			want:    "applied_destination_unverified",
+		},
+		{
+			name: "duplicate index paths are ambiguous", indexedTrash: "[Gmail]/Trash",
+			fixture: `insert into mailboxes(rowid,url) values (3,'imap://ABC/%5BGmail%5D/Trash');
+insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0);`,
+			want: "applied_destination_unverified",
+		},
+		{
+			name: "failed mapping cannot use a same-named nested folder", indexedTrash: trash, failMapping: true,
+			fixture: `insert into mailboxes(rowid,url) values (3,'imap://ABC/Work/%5BGmail%5D/Trash');
+insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,3,1,1,1787961600,42,1,0);`,
+			want: "applied_destination_unverified",
+		},
+		{
+			name: "changed account cannot match cached index", indexedTrash: "[Gmail]/Trash", accountID: "DEF",
+			fixture: `insert into messages(rowid,mailbox,subject,sender,date_sent,size,read,deleted) values (205,2,1,1,1787961600,42,1,0);`,
+			want:    "applied_destination_unverified",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := snapshotSQLiteFixture(t, `insert into mailboxes(rowid,url) values (1,'imap://ABC/%5BGmail%5D/Spam'),(2,'imap://ABC/%5BGmail%5D/Trash');`+tc.fixture)
+			accountID := tc.accountID
+			if accountID == "" {
+				accountID = "ABC"
+			}
+			trashResult := fmt.Sprintf(`printf '%%s\n' '{"path":"%s","accountId":"%s"}'`, tc.indexedTrash, accountID)
+			if tc.failMapping {
+				trashResult = "exit 94"
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+ *"JSON.stringify({path: trashPathForAccount"*) printf '%%s\n' '{"path":"%s"}' ;;
+ *"JSON.stringify({path: deleteSourcePath"*) printf '%%s\n' '{"path":"%s"}' ;;
+ *"JSON.stringify(deleteIndexMailboxScope(account, '%s'))"*) printf '%%s\n' '{"path":"[Gmail]/Spam","accountId":"ABC"}' ;;
+ *"JSON.stringify(deleteIndexMailboxScope(account, '%s'))"*) %s ;;
+ *) printf 'unexpected Mail bridge request' >&2; exit 93 ;;
+esac
+`, trash, source, source, trash, trashResult)
+			if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "osascript"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			previous := verificationBackoff
+			verificationBackoff = []time.Duration{0}
+			t.Cleanup(func() { verificationBackoff = previous })
+			item := BatchItem{ID: "101", Account: "Work", SourceMailbox: source, TargetMailbox: trash, Identity: snapshotTestIdentity(), Status: "succeeded", MarkedRead: true}
+			got, err := ReconcileMutations(client, BatchOptions{}, BatchResult{Action: "delete", MarkReadRequested: true, Items: []BatchItem{item}})
+			if g := got.Items[0]; g.VerifyStatus != tc.want {
+				t.Fatalf("verify status=%s (%s), want %s: %v", g.VerifyStatus, g.VerifyError, tc.want, err)
+			} else if tc.want == "confirmed_destination" && (err != nil || g.Observed == nil || len(g.Observed.DestinationIDs) != 1 || g.Observed.DestinationIDs[0] != "205" || g.Observed.SourcePresent || g.Observed.DestinationRead == nil || !*g.Observed.DestinationRead || g.SourceMailbox != source || g.TargetMailbox != trash) {
+				t.Fatalf("reconcile did not prove the original literal scopes: %+v, %v", g, err)
+			}
+		})
 	}
 }
 

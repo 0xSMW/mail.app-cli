@@ -154,12 +154,22 @@ func verifyMutationRelocations(client *Client, opts BatchOptions, verified []Bat
 		identityGroups[verificationMailboxKey{item.Account, item.TargetMailbox}] = append(identityGroups[verificationMailboxKey{item.Account, item.TargetMailbox}], relocationRef{index: i})
 	}
 	scopes := make([]identityVerificationScope, 0, len(identityGroups))
+	scopeErrors := make(map[verificationMailboxKey]error)
 	for key, refs := range identityGroups {
 		identities := make([]StableIdentity, 0, len(refs))
 		for _, ref := range refs {
 			identities = append(identities, verified[ref.index].Identity)
 		}
-		scopes = append(scopes, identityVerificationScope{key: key, identities: identities, literal: opts.Action == "delete"})
+		scope := identityVerificationScope{key: key, identities: identities}
+		if opts.Action == "delete" {
+			indexMailbox, err := client.deleteIndexScope(key.account, key.mailbox)
+			if err != nil {
+				scopeErrors[key] = fmt.Errorf("resolve delete verification mailbox %s: %w", key.mailbox, err)
+				continue
+			}
+			scope.literal = &indexMailbox
+		}
+		scopes = append(scopes, scope)
 	}
 	states := make([]RelocationState, len(verified))
 	lookupErrors := make([]error, len(verified))
@@ -188,6 +198,9 @@ func verifyMutationRelocations(client *Client, opts BatchOptions, verified []Bat
 		snapshot := client.getIdentitySnapshotForVerification(scopes)
 		for key, refs := range identityGroups {
 			matches, groupErr := snapshot[key].matches, snapshot[key].err
+			if err := scopeErrors[key]; err != nil {
+				groupErr = err
+			}
 			for _, ref := range refs {
 				item := verified[ref.index]
 				present := false

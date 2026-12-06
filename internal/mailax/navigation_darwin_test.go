@@ -3,7 +3,9 @@
 package mailax
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -12,7 +14,8 @@ import (
 // Compile the real bridge into an isolated Foundation fixture. Only public AX
 // boundary calls are replaced; ownership, traversal, expansion and row guards
 // execute the production Objective-C implementation without contacting Mail.
-func TestNativeNavigationProductionTrees(t *testing.T) {
+func compileNativeNavigationFixture(t *testing.T) string {
+	t.Helper()
 	source, err := filepath.Abs("native_darwin.m")
 	if err != nil {
 		t.Fatal(err)
@@ -22,6 +25,34 @@ func TestNativeNavigationProductionTrees(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compile production fixture: %v\n%s", err, out)
 	}
+	return binary
+}
+
+func TestNativeSelectReplyBooleans(t *testing.T) {
+	binary := compileNativeNavigationFixture(t)
+	out, err := exec.Command(binary, "select-reply").Output()
+	if err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(out))
+	for step, want := range []axReply{
+		{}, {Value: true}, {}, {}, {}, {}, {}, {Exhausted: true},
+	} {
+		var got axReply
+		if err := decoder.Decode(&got); err != nil {
+			t.Fatalf("decode select reply at step %d: %v\n%s", step, err, out)
+		}
+		if got.Error != "" || got.Value != want.Value || got.Exhausted != want.Exhausted {
+			t.Fatalf("select reply at step %d: got %+v, want %+v", step, got, want)
+		}
+	}
+	if err := decoder.Decode(new(axReply)); err != io.EOF {
+		t.Fatalf("expected end of select replies, got %v", err)
+	}
+}
+
+func TestNativeNavigationProductionTrees(t *testing.T) {
+	binary := compileNativeNavigationFixture(t)
 	for _, tc := range []struct {
 		name              string
 		matched           bool

@@ -203,26 +203,41 @@ func (n *nativeMail) mailboxExact(account appleevents.Value, name string) (apple
 // from distinct mailboxes sharing a leaf name. Only matching candidates incur
 // owner and ancestor reads; hundreds of unrelated label leaves stay bulk reads.
 func (n *nativeMail) canonicalMailbox(candidate nativeMailboxRef, expectedAccountID string) (string, string, error) {
-	actualName, err := n.stringProperty("pnam", candidate.ref)
+	parts, _, err := n.mailboxHierarchy(candidate, expectedAccountID)
 	if err != nil {
 		return "", "", err
 	}
+	identityParts := append([]string{expectedAccountID}, parts...)
+	identity, err := json.Marshal(identityParts)
+	if err != nil {
+		return "", "", err
+	}
+	return string(identity), strings.Join(parts, "/"), nil
+}
+
+// mailboxHierarchy also returns the outermost live container so index
+// verification can distinguish an account from a folder with the same name.
+func (n *nativeMail) mailboxHierarchy(candidate nativeMailboxRef, expectedAccountID string) ([]string, appleevents.Value, error) {
+	actualName, err := n.stringProperty("pnam", candidate.ref)
+	if err != nil {
+		return nil, appleevents.Value{}, err
+	}
 	if actualName != candidate.name {
-		return "", "", fmt.Errorf("mailbox collection changed during lookup")
+		return nil, appleevents.Value{}, fmt.Errorf("mailbox collection changed during lookup")
 	}
 	owner, err := n.get(appleevents.Property("mact", candidate.ref))
 	if err != nil {
-		return "", "", err
+		return nil, appleevents.Value{}, err
 	}
 	if !nativeReference(owner) {
-		return "", "", fmt.Errorf("Mail returned %s for mailbox account; expected reference", owner.Kind)
+		return nil, appleevents.Value{}, fmt.Errorf("Mail returned %s for mailbox account; expected reference", owner.Kind)
 	}
 	actualID, err := n.stringProperty("ID  ", owner)
 	if err != nil {
-		return "", "", err
+		return nil, appleevents.Value{}, err
 	}
 	if actualID != expectedAccountID {
-		return "", "", fmt.Errorf("mailbox resolved outside requested account")
+		return nil, appleevents.Value{}, fmt.Errorf("mailbox resolved outside requested account")
 	}
 	parts := []string{actualName}
 	current := candidate.ref
@@ -232,30 +247,25 @@ func (n *nativeMail) canonicalMailbox(candidate nativeMailboxRef, expectedAccoun
 			break
 		}
 		if err != nil {
-			return "", "", err
+			return nil, appleevents.Value{}, err
 		}
 		if parent.Kind == "null" || ((parent.Kind == "enum" || parent.Kind == "type") && parent.Code == "msng") {
 			break
 		}
 		if parent.Kind != "object" && parent.Kind != "opaque" {
-			return "", "", fmt.Errorf("Mail returned %s for mailbox container; expected reference or missing value", parent.Kind)
+			return nil, appleevents.Value{}, fmt.Errorf("Mail returned %s for mailbox container; expected reference or missing value", parent.Kind)
 		}
 		if depth == 32 {
-			return "", "", fmt.Errorf("mailbox container hierarchy exceeds 32 levels")
+			return nil, appleevents.Value{}, fmt.Errorf("mailbox container hierarchy exceeds 32 levels")
 		}
 		name, err := n.stringProperty("pnam", parent)
 		if err != nil {
-			return "", "", err
+			return nil, appleevents.Value{}, err
 		}
 		parts = append([]string{name}, parts...)
 		current = parent
 	}
-	identityParts := append([]string{expectedAccountID}, parts...)
-	identity, err := json.Marshal(identityParts)
-	if err != nil {
-		return "", "", err
-	}
-	return string(identity), strings.Join(parts, "/"), nil
+	return parts, current, nil
 }
 
 func (n *nativeMail) message(mailbox appleevents.Value, id string) (appleevents.Value, error) {

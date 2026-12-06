@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"syscall"
 	"time"
 )
 
 var ErrInvalidScanCheckpoint = errors.New("invalid scan checkpoint")
 
 const maxScanCheckpointBytes = 64 << 20
+const scanCheckpointLockSuffix = ".lck"
 
 type ScanCheckpointProvenance struct {
 	Path                 string `json:"path"`
@@ -227,8 +229,39 @@ func saveScanCheckpoint(path string, state scanCheckpoint) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+// The lock covers loading, observation, and replacement: atomic rename alone
+// cannot prevent an older resume from overwriting a newer completed traversal.
+// Keep the locked directory in place. A checkpoint file cannot replace it,
+// even if another writer tries to save to the same path.
+func lockScanCheckpoint(path string) (func(), error) {
+	lockPath := path + scanCheckpointLockSuffix
+	if err := os.Mkdir(lockPath, 0700); err != nil && !os.IsExist(err) {
+		return nil, checkpointError("create lock directory: %v", err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, checkpointError("open lock directory: %v", err)
+	}
+	info, err := f.Stat()
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		f.Close()
+		return nil, checkpointError("lock must be a private directory (0700)")
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, checkpointError("checkpoint is already in use: %v", err)
+	}
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }, nil
+}
+
 func scanCheckpointMessages(req ScanRequest, read func(SearchMailbox, int, *ScanPosition) (scanPage, error)) (ScanResult, error) {
 	path, _ := filepath.Abs(req.Checkpoint)
+	release, err := lockScanCheckpoint(path)
+	if err != nil {
+		return ScanResult{}, err
+	}
+	defer release()
 	state := scanCheckpoint{Version: 1, Request: checkpointIdentity(req), Fingerprint: checkpointFingerprint(checkpointIdentity(req))}
 	resumed := false
 	if !req.RestartCheckpoint {
