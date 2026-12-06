@@ -584,8 +584,6 @@ go vet ./... && go test ./...
 UPDATE_SURFACE=1 go test ./cmd -run TestSurfaceSnapshot   # after adding or removing commands or flags
 ```
 
-`docs/cli-ergonomics-plan.md` explains the 2.0 design; `docs/tui-plan.md` covers the terminal UI that builds on it; `plans/tars-real-world-reliability.md` tracks mutation integrity and stable identity work.
-
 ## Requirements
 
 - macOS 15 or newer with Mail.app configured

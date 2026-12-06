@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Opt-in, serial archive/sync acceptance check for one disposable fixture."""
+"""Opt-in, serial archive/sync acceptance check for one disposable fixture.
+
+Never replay the original ID after a timeout, recurrence, or ID change, and
+never replace an archive failure with deletion.
+"""
 
 import argparse
 import datetime as dt

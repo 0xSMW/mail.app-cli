@@ -128,14 +128,14 @@ func TestArchiveSourceResolutionPreservesExplicitNonGmailWithoutIndex(t *testing
 func TestArchiveSourceResolutionFailsClosedForGmailWithoutIndex(t *testing.T) {
 	withGmailCapabilityScript(t, "true")
 	t.Setenv("MAIL_APP_CLI_DISABLE_ENVELOPE_INDEX", "1")
-	items := NewClient().archiveSources([]BatchItem{{ID: "1", Account: "Klu", SourceMailbox: "Important"}}, true)
+	items := NewClient().archiveSources([]BatchItem{{ID: "1", Account: "Work", SourceMailbox: "Important"}}, true)
 	if len(items) != 1 || items[0].Status != "failed" || !strings.Contains(items[0].Error, "Gmail") {
 		t.Fatalf("items = %+v, want Gmail label resolution failure", items)
 	}
 }
 
 func TestArchiveLocationUsesInboxForGmailImportantAndInbox(t *testing.T) {
-	item := archiveItemFromLocation(BatchItem{ID: "1", Account: "Klu", SourceMailbox: "Important"}, MessageLocation{Account: "Klu", ArchiveMailbox: archiveSourceMailbox("All Mail", []string{"Important", "INBOX"}), IsGmail: true})
+	item := archiveItemFromLocation(BatchItem{ID: "1", Account: "Work", SourceMailbox: "Important"}, MessageLocation{Account: "Work", ArchiveMailbox: archiveSourceMailbox("All Mail", []string{"Important", "INBOX"}), IsGmail: true})
 	if item.SourceMailbox != "INBOX" || !item.GmailInboxSource {
 		t.Fatalf("archive item = %+v, want Gmail INBOX source", item)
 	}

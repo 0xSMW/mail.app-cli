@@ -142,6 +142,8 @@ Reconciliation reads the original receipt and checks current provider and Mail.a
 
 When several credential sets exist for that account, use `--email` to select the provider address recorded in the receipt. The current authenticated profile must still match that receipt.
 
+A receipt keeps its own baseline. A later deliberate label change can stop an older receipt's complete-baseline comparison from matching, even while a fresh `labels show` correctly reports the desired state.
+
 `providerConfirmed: true` means a fresh provider read matched the requested delta. `mailStatus: pending` means Mail.app's local membership observation has not yet matched; an open Mail viewer may lag further. These fields describe the observed state, rather than promising that Gmail rules or another client cannot change labels later.
 
 `labels list` supports `--count`, `--ids-only`, and `--jq`. Read-only show and reconcile commands support `--jq`. Add, remove, and credential commands reject `--jq` so a filter failure cannot hide a state-changing receipt. Existing archive and move commands retain their Mail.app behavior.

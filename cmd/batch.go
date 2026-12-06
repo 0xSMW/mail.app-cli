@@ -376,7 +376,7 @@ func (a *application) runSelectedBatch(action string, argIDs []string, targetMai
 func (a *application) collectBatchIDs(argIDs []string) ([]string, error) {
 	ids := append([]string(nil), argIDs...)
 	if a.batchStdin {
-		scanner := bufio.NewScanner(os.Stdin)
+		scanner := bufio.NewScanner(a.rootCmd.InOrStdin())
 		for scanner.Scan() {
 			if id := strings.TrimSpace(scanner.Text()); id != "" {
 				ids = append(ids, id)

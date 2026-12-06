@@ -329,3 +329,13 @@ func installBatchVerificationScript(t *testing.T, mode string) {
 	t.Setenv("MAIL_APP_CLI_BATCH_VERIFY_MODE", mode)
 	t.Setenv("MAIL_APP_CLI_AUTOMATION_LOCK_PATH", filepath.Join(t.TempDir(), "automation.lock"))
 }
+
+func TestCollectBatchIDsReadsInjectedStdin(t *testing.T) {
+	a := newApplication()
+	a.batchStdin = true
+	a.rootCmd.SetIn(strings.NewReader("12345\n\n 12346 \n"))
+	ids, err := a.collectBatchIDs([]string{"12344"})
+	if err != nil || strings.Join(ids, ",") != "12344,12345,12346" {
+		t.Fatalf("ids=%v err=%v", ids, err)
+	}
+}

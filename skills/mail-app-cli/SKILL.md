@@ -10,7 +10,7 @@ A Go CLI over macOS Mail.app. Reads are fast (Mail's local Envelope Index); writ
 ## Invariants
 
 - Add `--json` to every call and check `ok` (or the exit code) before trusting `data`. `ok: false` with data present means a receipt with failures or an unhealthy `doctor`; pure failures are on stderr as `{"ok": false, "code", "error", "hint", "exitCode"}`. Warnings are `notices` in the envelope.
-- Exit codes: 1 usage, 2 not found, 3 Mail.app unavailable (run `doctor`), 4 timeout, 5 incomplete search/scan/body read, 6 mutation failed, 7 internal.
+- Exit codes and their `code`: 1 `usage`, 2 `not_found`, 3 `unavailable` (run `doctor`), 4 `timeout`, 5 `partial` (incomplete search, scan, or body read), 6 `mutation_failed`, 7 `internal`.
 - IDs are numeric strings from `inbox`, `search`, `messages list`, and `show`. An ID alone is enough for every verb; the CLI finds the mailbox. Pass `--account`/`--mailbox` only when you know the CLI is wrong.
 - Every message mutation (`seen`, `unseen`, `flag`, `unflag`, `archive`, `delete`, `move`, `messages batch`) takes `--dry-run` and `--verify` and returns a receipt: `{action, dryRun, matched, succeeded, failed, skipped, items: [{id, account, sourceMailbox, targetMailbox, status, error}]}`. `send`, `drafts`, and `rules` take `--dry-run` and return their own shapes. Preview before acting on more than a couple of messages.
 - `send` is irreversible. Use `send --dry-run` to show the user the message, or `drafts create` when they should review in Mail.app.

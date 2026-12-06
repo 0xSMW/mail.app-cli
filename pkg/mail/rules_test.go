@@ -9,8 +9,8 @@ import (
 func TestCreateRuleScriptCombinesSenderAndSubjectConditions(t *testing.T) {
 	input := RuleInput{
 		Name:            `Clearance "publishes"`,
-		Account:         "Klu.ai",
-		FromDomain:      "support@npmjs.com",
+		Account:         "Example Account",
+		FromDomain:      "support@registry.example.test",
 		MoveTo:          "Trash",
 		Enabled:         true,
 		SubjectContains: []string{"Successfully published @clearance/", `package "ready"`},
@@ -19,13 +19,13 @@ func TestCreateRuleScriptCombinesSenderAndSubjectConditions(t *testing.T) {
 	script := createRuleScript(input)
 
 	for _, want := range []string{
-		`if name of acc is not "Klu.ai" then set shouldInspect to false`,
+		`if name of acc is not "Example Account" then set shouldInspect to false`,
 		`name:"Clearance \"publishes\""`,
 		`set all conditions must be met to true`,
 		`set mark read to true`,
 		`set enabled of newRule to true`,
 		`set enabled of newRule to false`,
-		`rule type:from header, qualifier:does contain value, expression:"support@npmjs.com"`,
+		`rule type:from header, qualifier:does contain value, expression:"support@registry.example.test"`,
 		`rule type:subject header, qualifier:does contain value, expression:"Successfully published @clearance/"`,
 		`rule type:subject header, qualifier:does contain value, expression:"package \"ready\""`,
 	} {
@@ -88,14 +88,14 @@ func TestValidateRuleInputRejectsEmptySubjectContains(t *testing.T) {
 func TestRuleFromInputIncludesNewConditionsAndActions(t *testing.T) {
 	rule := ruleFromInput(RuleInput{
 		Name:            "Weekly digest",
-		FromDomain:      "communications@ramp.com",
+		FromDomain:      "communications@billing.example.test",
 		MoveTo:          "Trash",
 		Enabled:         true,
 		SubjectContains: []string{"Your weekly digest ("},
 		MarkRead:        true,
 	})
 	wantConditions := []string{
-		"from contains communications@ramp.com",
+		"from contains communications@billing.example.test",
 		"subject contains Your weekly digest (",
 	}
 	wantActions := []string{"move to Trash", "mark read"}

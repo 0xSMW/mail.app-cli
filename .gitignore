@@ -24,3 +24,6 @@ go.work
 *.swp
 *.swo
 *~
+
+# Python bytecode from scripts/ tests
+__pycache__/

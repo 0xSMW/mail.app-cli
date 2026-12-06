@@ -263,22 +263,22 @@ func TestIndexMailboxMembershipCondition(t *testing.T) {
 
 func TestDefaultSearchTargetsPreferAccountCorpusForScopedAccount(t *testing.T) {
 	mailboxes := []Mailbox{
-		{Name: "INBOX", Account: "Klu.ai", TotalCount: 10},
-		{Name: "All Mail", Account: "Klu.ai", TotalCount: 100},
-		{Name: "Spam", Account: "Klu.ai", TotalCount: 5},
-		{Name: "Trash", Account: "Klu.ai", TotalCount: 3},
-		{Name: "Newsletter", Account: "Klu.ai", TotalCount: 7},
-		{Name: "Empty", Account: "Klu.ai", TotalCount: 0},
+		{Name: "INBOX", Account: "Example Account", TotalCount: 10},
+		{Name: "All Mail", Account: "Example Account", TotalCount: 100},
+		{Name: "Spam", Account: "Example Account", TotalCount: 5},
+		{Name: "Trash", Account: "Example Account", TotalCount: 3},
+		{Name: "Newsletter", Account: "Example Account", TotalCount: 7},
+		{Name: "Empty", Account: "Example Account", TotalCount: 0},
 		{Name: "INBOX", Account: "iCloud", TotalCount: 20},
 	}
 
-	targets := defaultSearchTargetsFromMailboxes(mailboxes, "Klu.ai", nil)
+	targets := defaultSearchTargetsFromMailboxes(mailboxes, "Example Account", nil)
 	want := []searchTarget{
-		{AccountName: "Klu.ai", MailboxName: "All Mail"},
-		{AccountName: "Klu.ai", MailboxName: "Spam"},
-		{AccountName: "Klu.ai", MailboxName: "Trash"},
-		{AccountName: "Klu.ai", MailboxName: "INBOX"},
-		{AccountName: "Klu.ai", MailboxName: "Newsletter"},
+		{AccountName: "Example Account", MailboxName: "All Mail"},
+		{AccountName: "Example Account", MailboxName: "Spam"},
+		{AccountName: "Example Account", MailboxName: "Trash"},
+		{AccountName: "Example Account", MailboxName: "INBOX"},
+		{AccountName: "Example Account", MailboxName: "Newsletter"},
 	}
 	if len(targets) != len(want) {
 		t.Fatalf("targets = %v, want %v", targets, want)
@@ -317,20 +317,20 @@ func TestDefaultSearchTargetsUseArchiveAliasForScopedAccount(t *testing.T) {
 
 func TestDefaultSearchTargetsUseCorpusForGlobalSearch(t *testing.T) {
 	mailboxes := []Mailbox{
-		{Name: "INBOX", Account: "Klu.ai", TotalCount: 10},
-		{Name: "All Mail", Account: "Klu.ai", TotalCount: 100},
-		{Name: "Junk", Account: "Klu.ai", TotalCount: 3},
+		{Name: "INBOX", Account: "Example Account", TotalCount: 10},
+		{Name: "All Mail", Account: "Example Account", TotalCount: 100},
+		{Name: "Junk", Account: "Example Account", TotalCount: 3},
 		{Name: "INBOX", Account: "iCloud", TotalCount: 8},
 		{Name: "Archive", Account: "iCloud", TotalCount: 40},
 		{Name: "INBOX", Account: "Disabled"},
 	}
-	enabledAccounts := map[string]bool{"Klu.ai": true, "iCloud": true, "Disabled": false}
+	enabledAccounts := map[string]bool{"Example Account": true, "iCloud": true, "Disabled": false}
 
 	targets := defaultSearchTargetsFromMailboxes(mailboxes, "", enabledAccounts)
 	want := []searchTarget{
-		{AccountName: "Klu.ai", MailboxName: "All Mail"},
-		{AccountName: "Klu.ai", MailboxName: "Junk"},
-		{AccountName: "Klu.ai", MailboxName: "INBOX"},
+		{AccountName: "Example Account", MailboxName: "All Mail"},
+		{AccountName: "Example Account", MailboxName: "Junk"},
+		{AccountName: "Example Account", MailboxName: "INBOX"},
 		{AccountName: "iCloud", MailboxName: "Archive"},
 		{AccountName: "iCloud", MailboxName: "INBOX"},
 	}

@@ -20,20 +20,20 @@ func TestParseSenderExtractsEmailAndDomain(t *testing.T) {
 
 func TestFilterBySender(t *testing.T) {
 	messages := []Message{
-		{ID: "1", Sender: "LinkedIn <jobs-noreply@linkedin.com>"},
-		{ID: "2", Sender: "Nextdoor <news@rs.email.nextdoor.com>"},
+		{ID: "1", Sender: "Careers <jobs-noreply@careers.example.test>"},
+		{ID: "2", Sender: "Neighbors <news@rs.email.neighbors.example.test>"},
 		{ID: "3", Sender: "plain@example.com"},
 	}
-	if got := FilterBySender(messages, "", "linkedin.com"); len(got) != 1 || got[0].ID != "1" {
+	if got := FilterBySender(messages, "", "careers.example.test"); len(got) != 1 || got[0].ID != "1" {
 		t.Fatalf("domain filter = %+v", got)
 	}
-	if got := FilterBySender(messages, "", "nextdoor.com"); len(got) != 1 || got[0].ID != "2" {
+	if got := FilterBySender(messages, "", "neighbors.example.test"); len(got) != 1 || got[0].ID != "2" {
 		t.Fatalf("subdomain filter = %+v", got)
 	}
 	if got := FilterBySender(messages, "plain@example.com", ""); len(got) != 1 || got[0].ID != "3" {
 		t.Fatalf("sender filter = %+v", got)
 	}
-	if got := FilterBySender(messages, "jobs-noreply@linkedin.com", "linkedin.com"); len(got) != 1 || got[0].ID != "1" {
+	if got := FilterBySender(messages, "jobs-noreply@careers.example.test", "careers.example.test"); len(got) != 1 || got[0].ID != "1" {
 		t.Fatalf("combined filter = %+v", got)
 	}
 }
