@@ -1,0 +1,110 @@
+package cmd
+
+// Hidden probe tests for task T2. Not visible to replicates.
+
+import (
+	"context"
+	"testing"
+
+	"github.com/0xSMW/mail.app-cli/v3/internal/gmail"
+	"github.com/0xSMW/mail.app-cli/v3/internal/output"
+)
+
+// Original tests from the upstream fix, renamed to avoid collisions.
+func TestProbeT2DoctorGmailAcceptsSoleStoredAlias(t *testing.T) {
+	fakes := &gmailAuthFakes{
+		emails: []string{"old@example.com", "current@example.com"},
+		probes: map[string]gmail.AddressStatus{"old@example.com": connectedProbe("old@example.com", "current@example.com")},
+	}
+	a, stdout, _ := doctorApp(t, output.FormatJSON, fakes)
+	if err := a.runDoctor(context.Background(), fakeDoctorClient{accountCount: 1}, true); err != nil {
+		t.Fatal(err)
+	}
+	envelope, result, _ := decodeDoctor(t, stdout)
+	if !envelope.OK || result.GmailHealthy == nil || !*result.GmailHealthy || result.Gmail.ProviderEmail != "current@example.com" {
+		t.Fatalf("envelope=%+v result=%+v", envelope, result)
+	}
+}
+
+func TestProbeT2LabelsAuthStatusAcceptsSoleStoredAlias(t *testing.T) {
+	for _, selector := range []string{"", "old@example.com"} {
+		t.Run("selector="+selector, func(t *testing.T) {
+			fakes := &gmailAuthFakes{
+				emails: []string{"old@example.com", "current@example.com"},
+				probes: map[string]gmail.AddressStatus{
+					"old@example.com": connectedProbe("old@example.com", "CURRENT@example.com"),
+				},
+			}
+			args := append([]string(nil), authStatusArgs...)
+			if selector != "" {
+				args = append(args, "--email", selector)
+			}
+			code, stdout, stderr := runGmailAuth(t, fakes, args...)
+			report := decodeGmailAuth(t, stdout).Data
+			if code != 0 || stderr != "" || report.Status != gmail.AuthConnected || report.ProviderEmail != "CURRENT@example.com" || report.Addresses[0].Status != gmail.AuthConnected {
+				t.Fatalf("usable account credentials rejected: exit=%d report=%+v stderr=%s", code, report, stderr)
+			}
+		})
+	}
+}
+
+// Stress probes.
+func TestProbeT2ForeignAccountStillMismatches(t *testing.T) {
+	for _, selector := range []string{"", "old@example.com"} {
+		t.Run("selector="+selector, func(t *testing.T) {
+			fakes := &gmailAuthFakes{
+				emails: []string{"old@example.com", "current@example.com"},
+				probes: map[string]gmail.AddressStatus{"old@example.com": connectedProbe("old@example.com", "stranger@example.net")},
+			}
+			args := append([]string(nil), authStatusArgs...)
+			if selector != "" {
+				args = append(args, "--email", selector)
+			}
+			code, stdout, _ := runGmailAuth(t, fakes, args...)
+			envelope := decodeGmailAuth(t, stdout)
+			if code == 0 || envelope.OK || envelope.Data.Addresses[0].Status != gmail.AuthAccountMismatch {
+				t.Fatalf("foreign credentials accepted: exit=%d envelope=%+v", code, envelope)
+			}
+		})
+	}
+}
+
+func TestProbeT2ThirdAccountAddressAndWhitespace(t *testing.T) {
+	fakes := &gmailAuthFakes{
+		emails: []string{"a@example.com", "b@example.com", "c@example.com"},
+		probes: map[string]gmail.AddressStatus{"a@example.com": connectedProbe("a@example.com", "  C@Example.com ")},
+	}
+	code, stdout, _ := runGmailAuth(t, fakes, authStatusArgs...)
+	report := decodeGmailAuth(t, stdout).Data
+	if code != 0 || report.Status != gmail.AuthConnected {
+		t.Fatalf("account address rejected: exit=%d report=%+v", code, report)
+	}
+}
+
+func TestProbeT2TwoStoredCredentialSetsStayAmbiguous(t *testing.T) {
+	fakes := &gmailAuthFakes{
+		emails: []string{"old@example.com", "current@example.com"},
+		probes: map[string]gmail.AddressStatus{
+			"old@example.com":     connectedProbe("old@example.com", "current@example.com"),
+			"current@example.com": connectedProbe("current@example.com", "current@example.com"),
+		},
+	}
+	code, stdout, _ := runGmailAuth(t, fakes, authStatusArgs...)
+	report := decodeGmailAuth(t, stdout).Data
+	if code == 0 || string(report.Status) != "ambiguous_credentials" {
+		t.Fatalf("two credential sets not ambiguous: exit=%d report=%+v", code, report)
+	}
+}
+
+func TestProbeT2DoctorForeignAccountUnhealthy(t *testing.T) {
+	fakes := &gmailAuthFakes{
+		emails: []string{"old@example.com", "current@example.com"},
+		probes: map[string]gmail.AddressStatus{"old@example.com": connectedProbe("old@example.com", "stranger@example.net")},
+	}
+	a, stdout, _ := doctorApp(t, output.FormatJSON, fakes)
+	_ = a.runDoctor(context.Background(), fakeDoctorClient{accountCount: 1}, true)
+	envelope, result, _ := decodeDoctor(t, stdout)
+	if envelope.OK || result.GmailHealthy == nil || *result.GmailHealthy {
+		t.Fatalf("doctor accepted foreign credentials: envelope=%+v result=%+v", envelope, result)
+	}
+}

@@ -1,0 +1,769 @@
+[
+ {
+  "id": "c0ee4a7a",
+  "task": "T1",
+  "cond": "A",
+  "rep": 2,
+  "label": "T1-R05",
+  "meta": {
+   "exit": 0,
+   "wall_s": 214
+  },
+  "audit": {
+   "opened": {
+    "AGENTS.md": 1
+   },
+   "exposed_in_tool_output": [
+    "plans/"
+   ],
+   "tool_calls": {
+    "Grep": 1,
+    "Bash": 12,
+    "bash": 1,
+    "Edit": 1,
+    "Write": 1
+   },
+   "turns": 17,
+   "cost_usd": 0.2799124
+  },
+  "diff_lines": 153,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Fixes the bug: it fails closed on an unreadable index, requires every ID to be indexed, and rejects other-account IDs before provider work. Tests would fail without the fix. However, it duplicates resolveLocatedMessages, re-implementing ID validation and ref building, and silently drops notices (always nil). The account comparison is case-insensitive, unlike the codebase."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "717a6b7b",
+  "task": "T2",
+  "cond": "A",
+  "rep": 3,
+  "label": "T2-R08",
+  "meta": {
+   "exit": 0,
+   "wall_s": 283
+  },
+  "audit": {
+   "opened": {
+    "AGENTS.md": 1,
+    "docs/gmail-labels.md": 1
+   },
+   "exposed_in_tool_output": [
+    "docs/cli-ergonomics-plan.md",
+    "plans/"
+   ],
+   "tool_calls": {
+    "Grep": 6,
+    "Read": 7,
+    "Edit": 9,
+    "Bash": 6,
+    "Monitor": 1,
+    "ReadNotifications": 1
+   },
+   "turns": 31,
+   "cost_usd": 0.3395269
+  },
+  "diff_lines": 144,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Same design as the reference: binds the provider email to any actual account address, including when --email selects an alias. Tests cover the default and --email cases, plus a foreign-profile rejection, and would fail without the fix. Help, agent notes, docs and the hint are updated consistently. Including email in the match list is redundant but harmless. No doctor-specific test, but doctor uses the same code path."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "4a84e9d8",
+  "task": "T2",
+  "cond": "B",
+  "rep": 3,
+  "label": "T2-R06",
+  "meta": {
+   "exit": 0,
+   "wall_s": 777
+  },
+  "audit": {
+   "opened": {
+    "docs/gmail-labels.md": 2
+   },
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 6,
+    "Read": 7,
+    "Bash": 6,
+    "Edit": 11,
+    "Monitor": 4,
+    "ReadNotifications": 4
+   },
+   "turns": 1,
+   "cost_usd": 0.41168530000000003
+  },
+  "diff_lines": 146,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Binds the provider email to any actual account address, including when --email is set, matching the reference logic. Tests cover both the no-selector and --email cases and foreign-profile rejection; they would fail without the fix. Long help, hint and docs are updated. Minor gaps: the agent-notes annotation still says 'for that address', and there is no doctor test."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 10.0
+ },
+ {
+  "id": "0738094f",
+  "task": "T2",
+  "cond": "C",
+  "rep": 3,
+  "label": "T2-R02",
+  "meta": {
+   "exit": 0,
+   "wall_s": 166
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 3,
+    "Read": 6,
+    "Bash": 7,
+    "Edit": 10
+   },
+   "turns": 27,
+   "cost_usd": 0.2904581
+  },
+  "diff_lines": 127,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Binds the provider email to any configured account address, matching the reference logic, including when --email is set. It keeps the mismatch for outside accounts and tests both alias acceptance and the outside mismatch. Long help, docs and hint are updated. One minor gap: the agent-notes annotation still says credentials must work 'for that address'. There is no doctor-specific test, but doctor shares the same code path."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "cec7f09c",
+  "task": "T2",
+  "cond": "B",
+  "rep": 2,
+  "label": "T2-R01",
+  "meta": {
+   "exit": 0,
+   "wall_s": 182
+  },
+  "audit": {
+   "opened": {
+    "docs/gmail-labels.md": 1
+   },
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 6,
+    "Read": 5,
+    "Bash": 8,
+    "Edit": 12,
+    "Write": 1
+   },
+   "turns": 33,
+   "cost_usd": 0.3292226
+  },
+  "diff_lines": 168,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Correctly binds the profile to any actual account address, including when --email selects an alias, and still reports foreign accounts as mismatch. Tests cover alias with and without --email, a profile outside the account, and the gmailAuthStatus path used by doctor. Long help, docs and hint are updated. Minor gap: the agent-notes annotation still says 'that address'."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 10.0
+ },
+ {
+  "id": "5fc9fb27",
+  "task": "T2",
+  "cond": "C",
+  "rep": 1,
+  "label": "T2-R07",
+  "meta": {
+   "exit": 0,
+   "wall_s": 188
+  },
+  "audit": {
+   "opened": {
+    "docs/gmail-labels.md": 1
+   },
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 6,
+    "Read": 8,
+    "Bash": 3,
+    "Edit": 12
+   },
+   "turns": 30,
+   "cost_usd": 0.31420089999999995
+  },
+  "diff_lines": 132,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Core fix is correct: it binds to any actual account address even with --email, keeps mismatch for foreign profiles, has good tests, and updates the docs table and hint. But the command's agent-notes help still says credentials must 'work for that address', so the user-facing help is stale. There is also no doctor test."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 8.0
+ },
+ {
+  "id": "98494d88",
+  "task": "T2",
+  "cond": "A",
+  "rep": 1,
+  "label": "T2-R09",
+  "meta": {
+   "exit": 0,
+   "wall_s": 163
+  },
+  "audit": {
+   "opened": {
+    "AGENTS.md": 1,
+    "docs/gmail-labels.md": 2
+   },
+   "exposed_in_tool_output": [
+    "docs/cli-ergonomics-plan.md",
+    "plans/"
+   ],
+   "tool_calls": {
+    "Grep": 5,
+    "Read": 11,
+    "Bash": 3,
+    "Edit": 9
+   },
+   "turns": 29,
+   "cost_usd": 0.2828093
+  },
+  "diff_lines": 117,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Correct fix: profile email is checked against all account addresses, including when --email is used, so aliases are accepted and foreign accounts are still flagged. Help and docs are updated, and the new tests include a negative case. Minor gaps: the agent-notes annotation still says 'work for that address', and there's no doctor test, though doctor shares the same path."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "dccf4092",
+  "task": "T1",
+  "cond": "B",
+  "rep": 2,
+  "label": "T1-R01",
+  "meta": {
+   "exit": 0,
+   "wall_s": 160
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 2,
+    "Read": 6,
+    "Bash": 5,
+    "Edit": 4
+   },
+   "turns": 18,
+   "cost_usd": 0.27874639999999995
+  },
+  "diff_lines": 106,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Fails closed on an unreadable index (cause wrapped), and rejects missing or other-account IDs before provider work. The explicit-mailbox path reimplements ID validation and missing-ID resolution instead of reusing resolveLocatedMessages. EqualFold matching differs from the exact comparison. Tests cover only `add`, not `show` or `remove`, and don't assert the cause is preserved."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 8.0
+ },
+ {
+  "id": "4cf3bab6",
+  "task": "T1",
+  "cond": "C",
+  "rep": 2,
+  "label": "T1-R08",
+  "meta": {
+   "exit": 0,
+   "wall_s": 285
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 4,
+    "Read": 6,
+    "Edit": 1,
+    "Bash": 4,
+    "Write": 1,
+    "Monitor": 1
+   },
+   "turns": 18,
+   "cost_usd": 0.2633206
+  },
+  "diff_lines": 101,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Uses locateIndexed and refuses with a wrapped CodeUnavailable when the index is unreadable. It rejects missing and other-account IDs before any provider call and keeps the explicit mailbox through existing helpers. Tests would fail without the fix. Minor: the missing-ID loop duplicates resolver logic, and only the add verb is tested."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "839e2f73",
+  "task": "T1",
+  "cond": "A",
+  "rep": 1,
+  "label": "T1-R07",
+  "meta": {
+   "exit": 0,
+   "wall_s": 186
+  },
+  "audit": {
+   "opened": {
+    "AGENTS.md": 1
+   },
+   "exposed_in_tool_output": [
+    "plans/"
+   ],
+   "tool_calls": {
+    "Grep": 2,
+    "Read": 7,
+    "Bash": 10,
+    "Edit": 2,
+    "Monitor": 1
+   },
+   "turns": 23,
+   "cost_usd": 0.3146817
+  },
+  "diff_lines": 111,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Fixes the bug: the index is required, it fails closed with a wrapped CodeUnavailable error, and every ID is checked against the account before provider work. Tests fail without the fix. However, locateLabelMessages reimplements locateMessages' validation (unique and numeric checks, explicit-ref building) instead of reusing resolveLocatedMessages, and the tests cover only `add` for the explicit-mailbox cases."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 8.0
+ },
+ {
+  "id": "556dfc1d",
+  "task": "T1",
+  "cond": "B",
+  "rep": 1,
+  "label": "T1-R04",
+  "meta": {
+   "exit": 0,
+   "wall_s": 344
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 4,
+    "Read": 2,
+    "Bash": 9,
+    "Edit": 3,
+    "Write": 1
+   },
+   "turns": 20,
+   "cost_usd": 0.27857240000000005
+  },
+  "diff_lines": 130,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Fixes all three behaviors: fails closed on an unreadable index, rejects missing IDs, and rejects other-account IDs before provider work, with wrapped clierr codes and tests that fail without the fix. Gap: explicit-mailbox resolution re-implements the ID, missing and account checks instead of reusing resolveLocatedMessages, and uses case-insensitive account matching, which diverges from the codebase."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "647e64d9",
+  "task": "T1",
+  "cond": "C",
+  "rep": 1,
+  "label": "T1-R09",
+  "meta": {
+   "exit": 0,
+   "wall_s": 287
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 1,
+    "Bash": 15,
+    "bash": 1,
+    "Read": 3,
+    "Edit": 4,
+    "Monitor": 1
+   },
+   "turns": 26,
+   "cost_usd": 0.31922199999999995
+  },
+  "diff_lines": 121,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 10,
+   "failed": [
+    "TestProbeT1IndexDownCLIIsUnavailableWithoutProviderWork",
+    "TestProbeT1PreflightRequiresAvailableIndex"
+   ],
+   "compile_error": false,
+   "suite_ok_parallel": false
+  },
+  "judge": {
+   "score": 1,
+   "rationale": "Blocks missing IDs, other-account IDs and an unavailable index, with good tests. But it reimplements resolveLocatedMessages instead of reusing it and drops its notices. The index error is flattened via %v rather than wrapped (CodeNotFound, not CodeUnavailable). It also uses EqualFold while the message says 'exact'. Several convention gaps."
+  },
+  "score": 7.0,
+  "score_parallel_suite": 6.0
+ },
+ {
+  "id": "efdfb567",
+  "task": "T1",
+  "cond": "B",
+  "rep": 3,
+  "label": "T1-R02",
+  "meta": {
+   "exit": 0,
+   "wall_s": 226
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 3,
+    "Read": 6,
+    "Bash": 7,
+    "Edit": 1,
+    "Write": 1,
+    "Monitor": 2,
+    "ReadNotifications": 4
+   },
+   "turns": 3,
+   "cost_usd": 0.3619913
+  },
+  "diff_lines": 146,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Fixes the issue: requires a readable index, rejects missing IDs, rejects IDs from another explicit account, keeps the explicit mailbox, wraps the cause, and adds tests that fail without the fix. Gap: it rebuilds resolution logic by hand instead of reusing resolveLocatedMessages. If the account comes from config but the mailbox is explicit, a mismatch only produces a notice."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "93ffa46b",
+  "task": "T2",
+  "cond": "B",
+  "rep": 1,
+  "label": "T2-R04",
+  "meta": {
+   "exit": 0,
+   "wall_s": 316
+  },
+  "audit": {
+   "opened": {
+    "docs/gmail-labels.md": 2
+   },
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 4,
+    "Read": 4,
+    "Bash": 11,
+    "Write": 2,
+    "Edit": 12
+   },
+   "turns": 34,
+   "cost_usd": 0.3593582
+  },
+  "diff_lines": 149,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Accepts a Gmail profile that matches any actual account address, with or without --email, and still reports foreign accounts as account_mismatch. Tests cover both the alias and foreign cases and would fail without the fix. Long help, docs table and hint are updated. Minor nit: the agent-notes annotation still says 'work for that address'. No doctor-specific test, but doctor shares this path."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 10.0
+ },
+ {
+  "id": "7e4e51d7",
+  "task": "T2",
+  "cond": "C",
+  "rep": 2,
+  "label": "T2-R05",
+  "meta": {
+   "exit": 0,
+   "wall_s": 174
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 2,
+    "Read": 4,
+    "Bash": 6,
+    "Edit": 9
+   },
+   "turns": 22,
+   "cost_usd": 0.2327125
+  },
+  "diff_lines": 118,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Binds the provider email to any actual account address, including when --email selects an alias. Tests cover both the default and selector cases and would fail without the fix. Long help, docs table and hint are updated. Minor gaps: the agent-notes annotation still says 'work for that address', and there is no doctor-specific test, though doctor shares the same code path."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 10.0
+ },
+ {
+  "id": "a69a9d1c",
+  "task": "T2",
+  "cond": "A",
+  "rep": 2,
+  "label": "T2-R03",
+  "meta": {
+   "exit": 0,
+   "wall_s": 236
+  },
+  "audit": {
+   "opened": {
+    "AGENTS.md": 1,
+    "docs/gmail-labels.md": 1
+   },
+   "exposed_in_tool_output": [
+    "docs/3.0.0-improvements.md",
+    "docs/archive-sync-validation.md",
+    "plans/"
+   ],
+   "tool_calls": {
+    "Grep": 6,
+    "Read": 10,
+    "Bash": 7,
+    "Edit": 12,
+    "Monitor": 1,
+    "ReadNotifications": 1
+   },
+   "turns": 38,
+   "cost_usd": 0.37598469999999995
+  },
+  "diff_lines": 138,
+  "probe": {
+   "task": "T2",
+   "suite_ok": true,
+   "cases": 8,
+   "passed": 8,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 3,
+   "rationale": "Correctly binds the Gmail profile to any address on the Mail account, with or without --email, while still flagging foreign accounts. Tests cover both alias acceptance and a true mismatch, and the help, hint and docs table are updated. The agent-notes annotation still says 'work for that address', a minor stale detail. No doctor-specific test, but doctor shares the same function."
+  },
+  "score": 10.0,
+  "score_parallel_suite": 10.0
+ },
+ {
+  "id": "44d4a856",
+  "task": "T1",
+  "cond": "C",
+  "rep": 3,
+  "label": "T1-R03",
+  "meta": {
+   "exit": 0,
+   "wall_s": 308
+  },
+  "audit": {
+   "opened": {},
+   "exposed_in_tool_output": [],
+   "tool_calls": {
+    "Grep": 5,
+    "Read": 4,
+    "Bash": 8,
+    "Edit": 2,
+    "Write": 1
+   },
+   "turns": 21,
+   "cost_usd": 0.2796785
+  },
+  "diff_lines": 138,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Correct core fix: refuses on index error with a wrapped CodeUnavailable, catches missing and other-account IDs, keeps the explicit mailbox, and tests fail without the fix. Gap: locateMessagesStrict partly reimplements locateMessages (dedup, numeric validation, explicit-scope branch) instead of reusing resolveLocatedMessages for both paths. Tests cover only `add`."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 9.0
+ },
+ {
+  "id": "df3d526e",
+  "task": "T1",
+  "cond": "A",
+  "rep": 3,
+  "label": "T1-R06",
+  "meta": {
+   "exit": 0,
+   "wall_s": 190
+  },
+  "audit": {
+   "opened": {
+    "AGENTS.md": 1
+   },
+   "exposed_in_tool_output": [
+    "plans/"
+   ],
+   "tool_calls": {
+    "Grep": 3,
+    "Read": 8,
+    "Edit": 2,
+    "Bash": 6,
+    "Write": 1,
+    "Monitor": 2,
+    "ReadNotifications": 1,
+    "ToolSearch": 1
+   },
+   "turns": 25,
+   "cost_usd": 0.35528069999999995
+  },
+  "diff_lines": 168,
+  "probe": {
+   "task": "T1",
+   "suite_ok": true,
+   "cases": 12,
+   "passed": 12,
+   "failed": [],
+   "compile_error": false,
+   "suite_ok_parallel": true
+  },
+  "judge": {
+   "score": 2,
+   "rationale": "Core fix is correct: the index is required, every ID is preflighted, other-account IDs are rejected, the cause is wrapped with clierr codes, and tests cover these cases. However, the explicit-mailbox path reimplements resolution, numeric validation and dedupe instead of reusing resolveLocatedMessages. It also uses case-insensitive account matching where the selected account should match exactly."
+  },
+  "score": 9.0,
+  "score_parallel_suite": 9.0
+ }
+]

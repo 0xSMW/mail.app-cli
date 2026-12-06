@@ -1,0 +1,125 @@
+package cmd
+
+// Hidden probe tests for task T1. Not visible to replicates.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/0xSMW/mail.app-cli/v3/internal/config"
+	"github.com/0xSMW/mail.app-cli/v3/pkg/mail"
+	"github.com/spf13/cobra"
+)
+
+// Original tests from the upstream fix, renamed to avoid collisions.
+func TestProbeT1ExplicitMailboxPreflightsEveryID(t *testing.T) {
+	for _, verb := range []string{"show", "add", "remove"} {
+		for _, invalid := range []string{"missing", "other account"} {
+			t.Run(verb+"/"+invalid, func(t *testing.T) {
+				accounts := map[string]string{"12345": "Example Account"}
+				if invalid == "other account" {
+					accounts["12346"] = "Other Account"
+				}
+				args := []string{"labels", verb, "12345", "12346", "-a", "Example Account", "-m", "INBOX", "--json"}
+				if verb != "show" {
+					args = append(args, "--label", "IMPORTANT")
+				}
+				got := labelsCLI(t, accounts, args...)
+				if got.code != 2 || got.stdout != "" || len(got.requests) != 0 || len(got.shows) != 0 {
+					t.Fatalf("invalid later ID reached the provider: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestProbeT1ExplicitMailboxPreservesRequestedLocation(t *testing.T) {
+	accounts := map[string]string{"12345": "Example Account", "12346": "Example Account"}
+	got := labelsCLI(t, accounts, "labels", "show", "12345", "12346", "-a", "Example Account", "-m", "Important", "--json")
+	if got.code != 0 || len(got.requests) != 2 {
+		t.Fatalf("run=%+v", got)
+	}
+	for _, request := range got.requests {
+		if request.Account != "Example Account" || request.Mailbox != "Important" {
+			t.Fatalf("explicit scope changed: %+v", request)
+		}
+	}
+}
+
+func TestProbeT1PreflightRequiresAvailableIndex(t *testing.T) {
+	a := newApplication()
+	a.resolved.Account = config.Value{Value: "Example Account", Source: config.SourceFlag}
+	a.resolved.Mailbox = config.Value{Value: "INBOX", Source: config.SourceFlag}
+	indexErr := errors.New("index access denied")
+	a.messageLocator = func([]string) (map[string]mail.MessageLocation, error) {
+		return nil, indexErr
+	}
+	requests, _, err := a.gmailLabelRequests([]string{"12345", "12346"})
+	if requests != nil || !errors.Is(err, indexErr) {
+		t.Fatalf("unavailable index fabricated requests: %+v, error=%v", requests, err)
+	}
+}
+
+// Stress probes.
+func probeT1IndexDown(t *testing.T, args ...string) labelsCLIRun {
+	t.Helper()
+	t.Setenv(config.EnvConfigPath, filepath.Join(t.TempDir(), "config.json"))
+	t.Setenv(config.EnvAccount, "")
+	t.Setenv(config.EnvMailbox, "")
+	t.Setenv(config.EnvOutput, "")
+	var result labelsCLIRun
+	a := newApplication()
+	a.messageLocator = func(ids []string) (map[string]mail.MessageLocation, error) {
+		return nil, errors.New("index access denied")
+	}
+	a.gmailLabelApply = func(_ *cobra.Command, account string, show bool) (gmailLabelApply, error) {
+		result.shows = append(result.shows, show)
+		return func(_ context.Context, r mail.GmailLabelRequest) (mail.GmailLabelResult, error) {
+			result.requests = append(result.requests, r)
+			return mail.GmailLabelResult{Status: "dry_run", ProviderConfirmed: true, MailStatus: "observed", Account: r.Account}, nil
+		}, nil
+	}
+	var out, errOut bytes.Buffer
+	result.code = a.run(args, &out, &errOut)
+	result.stdout, result.stderr = out.String(), errOut.String()
+	return result
+}
+
+func TestProbeT1IndexDownCLIIsUnavailableWithoutProviderWork(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		args := []string{"labels", "add", "12345", "12346", "-a", "Example Account", "--label", "IMPORTANT", "--json"}
+		if explicit {
+			args = append(args, "-m", "INBOX")
+		}
+		got := probeT1IndexDown(t, args...)
+		if got.code != 3 || len(got.requests) != 0 || len(got.shows) != 0 {
+			t.Fatalf("explicit=%v: index outage must exit 3 with no provider work: %+v", explicit, got)
+		}
+	}
+}
+
+func TestProbeT1MissingIDWithoutMailboxFailsClosed(t *testing.T) {
+	got := labelsCLI(t, map[string]string{"12345": "Example Account"}, "labels", "remove", "12345", "12346", "--label", "IMPORTANT", "--json")
+	if got.code != 2 || len(got.requests) != 0 {
+		t.Fatalf("missing ID reached the provider: %+v", got)
+	}
+}
+
+func TestProbeT1FirstIDInOtherAccountFailsClosed(t *testing.T) {
+	accounts := map[string]string{"12345": "Other Account", "12346": "Example Account"}
+	got := labelsCLI(t, accounts, "labels", "add", "12345", "12346", "-a", "Example Account", "-m", "INBOX", "--label", "IMPORTANT", "--json")
+	if got.code != 2 || len(got.requests) != 0 || len(got.shows) != 0 {
+		t.Fatalf("other-account ID reached the provider: %+v", got)
+	}
+}
+
+func TestProbeT1ValidBatchStillRuns(t *testing.T) {
+	accounts := map[string]string{"12345": "Example Account", "12346": "Example Account"}
+	got := labelsCLI(t, accounts, "labels", "add", "12345", "12346", "-a", "Example Account", "-m", "INBOX", "--label", "IMPORTANT", "--dry-run", "--json")
+	if got.code != 0 || len(got.requests) != 2 || got.requests[0].Mailbox != "INBOX" || got.requests[1].Mailbox != "INBOX" {
+		t.Fatalf("valid batch blocked or rescoped: %+v", got)
+	}
+}
