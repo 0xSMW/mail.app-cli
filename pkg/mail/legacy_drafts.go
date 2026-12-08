@@ -3,6 +3,7 @@ package mail
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -14,6 +15,12 @@ type legacyDraftRow struct {
 type legacyDraftScope struct {
 	AccountID string   `json:"accountID"`
 	Path      []string `json:"path"`
+}
+
+type legacyDraftBodyRead struct {
+	legacyDraftRow
+	cached   Message
+	complete bool
 }
 
 func (c *Client) listLegacyDrafts(accountName string, limit int) ([]Message, error) {
@@ -108,7 +115,9 @@ if (match === null) {
 		return nil, fmt.Errorf("draft identity readback mismatch")
 	}
 	c.enrichLegacyDraftBodies([]legacyDraftRow{reply.Row})
-	populateMailLinks(reply.Row.Message)
+	if reply.Row.Message.LinkStatus == nil {
+		populateMailLinks(reply.Row.Message)
+	}
 	return reply.Row.Message, nil
 }
 
@@ -156,13 +165,25 @@ func (c *Client) enrichLegacyDraftBodies(rows []legacyDraftRow) {
 	if len(rows) == 0 {
 		return
 	}
+	deadline := time.Now().Add(mailContentFetchBudget())
+	// Hold cached data until Mail revalidates the exact role membership.
+	staged := make([]legacyDraftBodyRead, len(rows))
+	reads := make([]draftDiskRead, len(rows))
+	for i, row := range rows {
+		staged[i] = legacyDraftBodyRead{legacyDraftRow: row, cached: *row.Message}
+		reads[i] = draftDiskRead{message: &staged[i].cached, accountID: row.Scope.AccountID, path: row.Scope.Path}
+	}
+	complete := c.enrichDraftsFromDisk(reads)
 	type accountRows struct {
-		name string
-		rows []legacyDraftRow
+		name     string
+		cached   []*legacyDraftBodyRead
+		toRender []*legacyDraftBodyRead
 	}
 	var groups []accountRows
 	positions := make(map[string]int)
-	for _, row := range rows {
+	for i := range staged {
+		row := &staged[i]
+		row.complete = complete[i]
 		account := row.Message.Account
 		i, exists := positions[account]
 		if !exists {
@@ -170,49 +191,80 @@ func (c *Client) enrichLegacyDraftBodies(rows []legacyDraftRow) {
 			positions[account] = i
 			groups = append(groups, accountRows{name: account})
 		}
-		groups[i].rows = append(groups[i].rows, row)
-	}
-	deadline := time.Now().Add(mailContentFetchBudget())
-	for _, group := range groups {
-		timeout := time.Until(deadline)
-		var bodies map[string]struct {
-			Content *string `json:"content"`
-			Error   string  `json:"error"`
-		}
-		var err error
-		if timeout <= 0 {
-			err = fmt.Errorf("content fetch budget exhausted")
+		if row.complete {
+			groups[i].cached = append(groups[i].cached, row)
 		} else {
-			requests := make([]struct {
-				ID    string           `json:"id"`
-				Scope legacyDraftScope `json:"scope"`
-			}, len(group.rows))
-			for i, row := range group.rows {
-				requests[i].ID, requests[i].Scope = row.Message.ID, row.Scope
-			}
-			encoded, _ := json.Marshal(requests)
-			script := jxaLegacyDraftScope(group.name) + fmt.Sprintf(jxaLegacyDraftContent, encoded)
-			err = c.runJXAJSON(script, timeout, "draft content", &bodies)
+			groups[i].toRender = append(groups[i].toRender, row)
 		}
-		if err != nil {
+	}
+	// Complete cache reads can return as soon as Mail verifies membership.
+	for _, group := range groups {
+		c.enrichLegacyDraftBodyChunks(group.name, group.cached, deadline)
+	}
+	for _, group := range groups {
+		c.enrichLegacyDraftBodyChunks(group.name, group.toRender, deadline)
+	}
+}
+
+func (c *Client) enrichLegacyDraftBodyChunks(account string, rows []*legacyDraftBodyRead, deadline time.Time) {
+	for chunk := range slices.Chunk(rows, 10) {
+		timeout := min(time.Until(deadline), 10*time.Second)
+		if err := c.enrichLegacyDraftBodyChunk(account, chunk, timeout); err != nil {
 			c.warnContentFallback(err)
-		}
-		for _, row := range group.rows {
-			message := row.Message
-			body := bodies[message.ID]
-			switch {
-			case err != nil:
-				message.ContentError = err.Error()
-			case body.Error != "":
-				message.ContentError = body.Error
-			case body.Content == nil:
-				message.ContentError = "draft content was unavailable"
-			default:
-				message.Content = *body.Content
-				message.ContentSource = BodySourceMail
+			for _, row := range chunk {
+				row.Message.ContentError = err.Error()
 			}
 		}
 	}
+}
+
+func (c *Client) enrichLegacyDraftBodyChunk(account string, rows []*legacyDraftBodyRead, timeout time.Duration) error {
+	if timeout <= 0 {
+		return fmt.Errorf("content fetch budget exhausted")
+	}
+	requests := make([]struct {
+		ID              string           `json:"id"`
+		Scope           legacyDraftScope `json:"scope"`
+		ValidateOnly    bool             `json:"validateOnly"`
+		HasPartialCache bool             `json:"hasPartialCache"`
+	}, len(rows))
+	for i, row := range rows {
+		requests[i].ID, requests[i].Scope = row.Message.ID, row.Scope
+		requests[i].ValidateOnly = row.complete
+		requests[i].HasPartialCache = !row.complete && row.cached.BodyDiagnostics != nil
+	}
+	encoded, _ := json.Marshal(requests)
+	script := jxaLegacyDraftScope(account) + fmt.Sprintf(jxaLegacyDraftContent, encoded)
+	var bodies map[string]struct {
+		Verified bool    `json:"verified"`
+		Content  *string `json:"content"`
+		Error    string  `json:"error"`
+	}
+	if err := c.runJXAJSON(script, timeout, "draft content", &bodies); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		message := row.Message
+		body := bodies[message.ID]
+		if body.Verified {
+			*message = row.cached
+			if row.complete {
+				continue
+			}
+		}
+		switch {
+		case body.Error != "":
+			message.ContentError = body.Error
+		case !body.Verified || body.Content == nil:
+			message.ContentError = "draft content was unavailable"
+		default:
+			message.Content = *body.Content
+			message.ContentSource = BodySourceMail
+			message.ContentError = ""
+			populateMailLinks(message)
+		}
+	}
+	return nil
 }
 
 func jxaLegacyDraftScope(accountName string) string {
@@ -323,18 +375,29 @@ if (accounts.length !== 1) throw new Error('Draft account changed before reading
 const {account, id:ownerID} = accounts[0];
 const box = legacyDraftMailboxForAccount(account, ownerID, false);
 const result = {};
-for (const {id, scope} of requests) {
+const transportErrors = [-1712, -609, -600, -1743, -10004];
+for (const {id, scope, validateOnly, hasPartialCache} of requests) {
  try {
   if (scope.accountID !== ownerID || !sameLegacyDraftPath(box, ownerID, scope.path)) {
    throw new Error('Draft role changed before reading content');
   }
   const msg = legacyScopedDraft(box, ownerID, scope.path, id);
   if (msg === null) throw new Error('Draft changed before reading content');
-  const content = msg.content() || '';
+  if (validateOnly) {
+   result[id] = {verified:true};
+   continue;
+  }
+  let body;
+  try {
+   body = {content:msg.content() || ''};
+  } catch (e) {
+   if (!hasPartialCache || transportErrors.includes(e.errorNumber)) throw e;
+   body = {error:String(e)};
+  }
   if (!verifyLegacyDraft(msg, ownerID, scope.path, id)) throw new Error('Draft changed while reading content');
-  result[id] = {content};
+  result[id] = {verified:true, ...body};
  } catch (e) {
-  if ([-1712, -609, -600, -1743, -10004].includes(e.errorNumber)) throw e;
+  if (transportErrors.includes(e.errorNumber)) throw e;
   result[id] = {error:String(e)};
  }
 }

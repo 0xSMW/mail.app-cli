@@ -41,7 +41,10 @@ function mailbox(owner, name, fixturePath, drafts) {
    source: () => { throw new Error('Raw source unavailable'); },
    content: () => {
     if (mode === 'body-unavailable') throw new Error('Body unavailable');
-    if (mode === 'body-timeout') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
+    if (mode === 'body-timeout' || (mode === 'second-body-chunk-timeout' && id === 100) ||
+        (mode === 'uncached-body-timeout' && id === 41)) {
+     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
+    }
     if (mode === 'body-transport') throw Object.assign(new Error('Body transport unavailable'), {errorNumber: -609});
     return 'Draft body https://example.test/';
    },
@@ -79,6 +82,9 @@ const middle = {id: 50, date: '2026-12-02T00:00:00Z'};
 const tombstone = {id: 43, date: '2026-12-04T00:00:00Z', deleted: true};
 const roleDrafts = [old, latest, tombstone];
 if (mode === 'duplicate-mailbox-id') roleDrafts.push(latest);
+if (mode === 'second-body-chunk-timeout') {
+ for (let id = 100; id <= 110; id++) roleDrafts.push({id, date: Date.UTC(2026, 11, id - 95)});
+}
 const workspaceDrafts = mailbox(workspace, 'Bozze', '[Gmail]/Bozze', roleDrafts);
 const personalDrafts = mailbox(personal, 'Drafts', 'Personal/Drafts', mode === 'ambiguous-id' ? [middle, latest] : [middle]);
 const ordinaryDrafts = mailbox(workspace, 'Drafts', 'Workspace/Drafts', []);
@@ -94,11 +100,14 @@ const roles = [workspaceDrafts, personalDrafts];
 if (mode === 'duplicate-role') roles.push(ordinaryDrafts);
 let roleReads = 0;
 let workspaceQueries = 0;
-if (mode === 'moved-message' || mode === 'outside-mailbox') {
+if (mode === 'moved-message' || mode === 'outside-mailbox' || mode === 'body-moved-message') {
  const scopedQuery = workspaceDrafts.messages.whose;
  workspaceDrafts.messages.whose = filter => () => {
   workspaceQueries++;
-  if (mode === 'outside-mailbox' || workspaceQueries > 1) return leafDecoy.messages.whose(filter)();
+  if (mode === 'outside-mailbox' || (mode === 'moved-message' && workspaceQueries > 1) ||
+      (mode === 'body-moved-message' && args[3].includes('const requests = '))) {
+   return leafDecoy.messages.whose(filter)();
+  }
   return scopedQuery(filter)();
  };
  workspaceDrafts.messages.byId = id => leafDecoy.messages.byId(id);

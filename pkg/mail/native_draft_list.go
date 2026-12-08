@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	ae "github.com/0xSMW/mail.app-cli/v3/internal/appleevents"
 )
@@ -26,7 +27,11 @@ func (c *Client) listNativeDrafts(accountName string, limit int) ([]Message, err
 			accounts = []ae.Value{account}
 		}
 
-		boxes := make(map[string]ae.Value, len(accounts))
+		type draftMailbox struct {
+			account ae.Value
+			box     nativeMailboxRef
+		}
+		boxes := make(map[string]draftMailbox, len(accounts))
 		seen := make(map[string]bool, len(accounts))
 		for _, account := range accounts {
 			name, err := n.stringProperty("pnam", account)
@@ -51,7 +56,7 @@ func (c *Client) listNativeDrafts(accountName string, limit int) ([]Message, err
 			if err != nil {
 				return err
 			}
-			boxes[name] = box
+			boxes[name] = draftMailbox{account: account, box: nativeMailboxRef{ref: box, name: mailbox}}
 			// Each role's newest page contains any of its drafts that can
 			// appear in the global page, regardless of Mail's collection order.
 			drafts, err := n.listMailboxMessages(box, name, mailbox, nativeMailboxListOptions{limit: limit, newestFirst: true})
@@ -66,23 +71,63 @@ func (c *Client) listNativeDrafts(accountName string, limit int) ([]Message, err
 		}
 
 		messages = sortAndSlice(messages, 0, limit)
+		var staged []Message
+		var diskComplete []bool
+		if len(messages) > 0 && c.draftDiskBodiesEnabled() {
+			staged = slices.Clone(messages)
+			scopes := make(map[string]draftDiskRead, len(boxes))
+			rows := make([]draftDiskRead, len(messages))
+			for i := range staged {
+				message := &staged[i]
+				scope, checked := scopes[message.Account]
+				if !checked {
+					box := boxes[message.Account]
+					scope.accountID, scope.path = n.draftDiskScope(box.account, box.box)
+					scopes[message.Account] = scope
+				}
+				scope.message = message
+				rows[i] = scope
+			}
+			diskComplete = c.WithContext(n.ctx).enrichDraftsFromDisk(rows)
+		}
 		content := *n
 		contentContext, cancel := context.WithTimeout(n.ctx, mailContentFetchBudget())
 		defer cancel()
 		content.ctx = contentContext
-		for i := range messages {
+		// Validate complete cache entries before any optional Mail render can
+		// exhaust the content budget.
+		for i, complete := range diskComplete {
+			if !complete {
+				continue
+			}
 			message := &messages[i]
-			body, err := content.readListedDraftContent(boxes[message.Account], message.ID)
+			if _, err := content.activeListedDraft(boxes[message.Account].box.ref, message.ID); err != nil {
+				message.ContentError = err.Error()
+				c.warnContentFallback(err)
+				if contentContext.Err() != nil {
+					return nil
+				}
+				continue
+			}
+			*message = staged[i]
+		}
+		for i := range messages {
+			if diskComplete != nil && diskComplete[i] {
+				continue
+			}
+			var cached *Message
+			if staged != nil && staged[i].BodyDiagnostics != nil {
+				cached = &staged[i]
+			}
+			message := &messages[i]
+			err := content.readListedDraftContent(boxes[message.Account].box.ref, message, cached)
 			if err != nil {
 				message.ContentError = err.Error()
 				c.warnContentFallback(err)
 				if contentContext.Err() != nil {
 					break
 				}
-				continue
 			}
-			message.Content = body
-			message.ContentSource = BodySourceMail
 		}
 		return nil
 	})
@@ -92,38 +137,87 @@ func (c *Client) listNativeDrafts(accountName string, limit int) ([]Message, err
 	return messages, nil
 }
 
-func (n *nativeMail) readListedDraftContent(box ae.Value, id string) (string, error) {
+// draftDiskScope is optional. An unproved physical path leaves the draft on
+// the existing Mail-rendered content path.
+func (n *nativeMail) draftDiskScope(account ae.Value, box nativeMailboxRef) (string, []string) {
+	accountID, err := n.stringProperty("ID  ", account)
+	if err != nil || accountID == "" {
+		return "", nil
+	}
+	parts, root, err := n.mailboxHierarchy(box, accountID)
+	if err != nil {
+		return "", nil
+	}
+	rootID, err := n.get(ae.Property("ID  ", root))
+	if err != nil && !nativeOptionalProperty(err) {
+		return "", nil
+	}
+	if len(parts) > 1 && rootID.Kind == "string" && rootID.Text == accountID {
+		return accountID, parts[1:]
+	}
+	owner, err := n.get(ae.Property("mact", root))
+	if err != nil {
+		return "", nil
+	}
+	ownerID, err := n.stringProperty("ID  ", owner)
+	if err != nil || ownerID != accountID {
+		return "", nil
+	}
+	return accountID, parts
+}
+
+// activeListedDraft rechecks the role after metadata or cached MIME reads.
+// Mail's index can still describe a draft that has moved or been deleted.
+func (n *nativeMail) activeListedDraft(box ae.Value, id string) (ae.Value, error) {
 	ref, err := n.message(box, id)
 	if err != nil {
-		return "", err
+		return ae.Value{}, err
 	}
 	if err := n.requireActiveDraft(ref); err != nil {
-		return "", err
+		return ae.Value{}, err
 	}
 	if err := n.requireDraftMailboxMembership(box, ref.Fields["seld"]); err != nil {
-		return "", err
+		return ae.Value{}, err
 	}
-	body, err := n.stringProperty("ctnt", ref)
+	return ref, nil
+}
+
+func (n *nativeMail) readListedDraftContent(box ae.Value, message, cached *Message) error {
+	ref, err := n.activeListedDraft(box, message.ID)
 	if err != nil {
-		return "", err
+		return err
+	}
+	body, renderErr := n.stringProperty("ctnt", ref)
+	if renderErr != nil && cached == nil {
+		return renderErr
 	}
 	fields, err := n.getFields(ref, "ID  ", "isdl")
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := nativeRequireFields(fields, map[string]string{"ID  ": "int", "isdl": "bool"}); err != nil {
-		return "", err
+		return err
 	}
-	if outgoingID(fields["ID  "]) != id {
-		return "", fmt.Errorf("draft ID changed during content read")
+	if outgoingID(fields["ID  "]) != message.ID {
+		return fmt.Errorf("draft ID changed during content read")
 	}
 	if fields["isdl"].Boolean {
-		return "", notFound("draft", id)
+		return notFound("draft", message.ID)
 	}
 	if err := n.requireDraftMailboxMembership(box, fields["ID  "]); err != nil {
-		return "", err
+		return err
 	}
-	return body, nil
+	if cached != nil {
+		*message = *cached
+	}
+	if renderErr != nil {
+		return renderErr
+	}
+	message.Content = body
+	message.ContentSource = BodySourceMail
+	message.ContentError = ""
+	populateMailLinks(message)
+	return nil
 }
 
 func (n *nativeMail) requireDraftMailboxMembership(box, id ae.Value) error {

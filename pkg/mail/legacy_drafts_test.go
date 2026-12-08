@@ -144,6 +144,90 @@ func TestLegacyDraftsReturnMetadataWhenOptionalBodyFails(t *testing.T) {
 	}
 }
 
+func TestLegacyDraftListKeepsEarlierBodiesWhenLaterChunkTimesOut(t *testing.T) {
+	legacyDraftsFixture(t)
+	t.Setenv("LEGACY_DRAFT_FIXTURE_MODE", "second-body-chunk-timeout")
+	t.Setenv("MAIL_APP_CLI_CONTENT_TIMEOUT", "2")
+	rows, err := NewClient().ListDrafts("Workspace", 11)
+	if err != nil || len(rows) != 11 {
+		t.Fatalf("list = %+v, %v", rows, err)
+	}
+	for i, message := range rows {
+		id := fmt.Sprint(110 - i)
+		if message.ID != id || message.Subject != "[Gmail]/Bozze "+id {
+			t.Fatalf("row %d metadata = %+v", i, message)
+		}
+		if i < 10 {
+			if message.Content != "Draft body https://example.test/" || message.ContentSource != BodySourceMail || message.ContentError != "" {
+				t.Fatalf("first chunk row %d = %+v", i, message)
+			}
+		} else if message.Content != "" || message.ContentSource != "" || !strings.Contains(message.ContentError, "timed out") {
+			t.Fatalf("timed out row = %+v", message)
+		}
+	}
+}
+
+func TestLegacyDraftReadsRequireLiveMembershipForDiskBody(t *testing.T) {
+	path := os.Getenv("PATH")
+	legacyDraftsFixture(t)
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+path)
+	draftDiskFixture(t, "imap://workspace-id/%5BGmail%5D/Bozze", 42,
+		"Message-ID: <draft-42@example.test>\nContent-Type: text/html\n\n<a href=\"https://disk.example.test/\">Cached draft</a>")
+	client := NewClient()
+	for _, mode := range []string{"body-unavailable", "body-moved-message"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("LEGACY_DRAFT_FIXTURE_MODE", mode)
+			rows, err := client.ListDrafts("Workspace", 1)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("list = %+v, %v", rows, err)
+			}
+			draft, err := client.GetDraft("Workspace", "42")
+			if err != nil || draft == nil {
+				t.Fatalf("show = %+v, %v", draft, err)
+			}
+			for _, message := range []*Message{&rows[0], draft} {
+				if message.ID != "42" || message.Subject != "[Gmail]/Bozze 42" {
+					t.Fatalf("nested draft metadata = %+v", message)
+				}
+				if mode == "body-moved-message" {
+					if message.Content != "" || message.ContentSource != "" || len(message.Links) != 0 ||
+						!strings.Contains(message.ContentError, "Draft moved outside the designated mailbox") {
+						t.Fatalf("stale cache after move = %+v", message)
+					}
+					continue
+				}
+				if message.Content != "Cached draft" || message.ContentSource != BodySourceDisk || message.ContentError != "" ||
+					message.LinkStatus == nil || !message.LinkStatus.Complete || len(message.Links) != 1 || message.Links[0].URL != "https://disk.example.test/" {
+					t.Fatalf("cached nested draft = %+v", message)
+				}
+			}
+		})
+	}
+}
+
+func TestLegacyDraftListKeepsVerifiedCacheWhenRendererTimesOut(t *testing.T) {
+	path := os.Getenv("PATH")
+	legacyDraftsFixture(t)
+	t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+path)
+	t.Setenv("LEGACY_DRAFT_FIXTURE_MODE", "uncached-body-timeout")
+	t.Setenv("MAIL_APP_CLI_CONTENT_TIMEOUT", "2")
+	draftDiskFixture(t, "imap://workspace-id/%5BGmail%5D/Bozze", 42,
+		"Content-Type: text/html\n\n<a href=\"https://disk.example.test/\">Cached draft</a>")
+	rows, err := NewClient().ListDrafts("Workspace", 2)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("list = %+v, %v", rows, err)
+	}
+	cached, uncached := rows[0], rows[1]
+	if cached.ID != "42" || cached.Content != "Cached draft" || cached.ContentSource != BodySourceDisk || cached.ContentError != "" ||
+		len(cached.Links) != 1 || cached.Links[0].URL != "https://disk.example.test/" {
+		t.Fatalf("cached draft = %+v", cached)
+	}
+	if uncached.ID != "41" || uncached.Subject != "[Gmail]/Bozze 41" || uncached.Content != "" ||
+		uncached.ContentSource != "" || !strings.Contains(uncached.ContentError, "timed out") {
+		t.Fatalf("timed out draft = %+v", uncached)
+	}
+}
+
 func TestLegacyDraftsMalformedReplyDoesNotEstablishAbsence(t *testing.T) {
 	t.Setenv("MAIL_APP_CLI_BACKEND", "legacy")
 	t.Setenv("MAIL_APP_CLI_AUTOMATION_LOCK_PATH", filepath.Join(t.TempDir(), "automation.lock"))
