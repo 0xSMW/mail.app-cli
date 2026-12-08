@@ -72,7 +72,7 @@ func TestSendingRestrictionAllowsDraftsAndPreview(t *testing.T) {
 	}{
 		{[]string{"drafts", "create", "--subject", "Review", "--body", "Text", "--to", "to@example.test"}, `{"ok":true,"result":{"account":"Work","accountId":"work-id","sender":"work@example.test","status":"saved","submitted":false,"draft":{"id":"42","account":"Work","mailbox":"Drafts"}}}`},
 		{[]string{"send", "-t", "to@example.test", "-s", "Test", "--dry-run"}, `{"ok":true,"result":{"account":"Work","accountId":"work-id","sender":"work@example.test","status":"preview","submitted":false}}`},
-		{[]string{"drafts", "list"}, `[]`},
+		{[]string{"drafts", "list"}, `{"messages":[]}`},
 		{[]string{"drafts", "update", "42", "--dry-run", "--subject", "Updated"}, ``},
 		{[]string{"drafts", "delete", "42", "--dry-run"}, ``},
 	}

@@ -95,30 +95,39 @@ func (c *Client) UpdateDraft(accountName, draftID string, input DraftInput) (*Me
 	return updated, nil
 }
 
-func (c *Client) GetDraft(accountName, draftID string) (*Message, error) {
+// ListDrafts lists active messages in Mail's designated Drafts mailboxes,
+// newest first. An empty account name lists drafts across accounts.
+func (c *Client) ListDrafts(accountName string, limit int) ([]Message, error) {
+	var messages []Message
+	var err error
 	if c.nativeEnabled() {
-		snapshot, err := c.readNativeDraftSnapshot(accountName, draftID)
-		if err != nil {
-			return nil, err
-		}
-		return snapshot.Message, nil
+		messages, err = c.listNativeDrafts(accountName, limit)
+	} else {
+		messages, err = c.listLegacyDrafts(accountName, limit)
 	}
-	const pageSize = 500
-	for offset := 0; ; offset += pageSize {
-		messages, err := c.GetUnifiedMessagesJSON("drafts", pageSize, offset, true)
-		if err != nil {
-			return nil, err
-		}
-		for _, message := range messages {
-			if message.ID == draftID && (accountName == "" || message.Account == accountName) {
-				return &message, nil
-			}
-		}
-		if len(messages) < pageSize {
-			break
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) == 0 {
+		return []Message{}, nil
+	}
+	for i := range messages {
+		if messages[i].LinkStatus == nil {
+			populateMailLinks(&messages[i])
 		}
 	}
-	return nil, notFound("draft", draftID)
+	return messages, nil
+}
+
+func (c *Client) GetDraft(accountName, draftID string) (*Message, error) {
+	if !c.nativeEnabled() {
+		return c.getLegacyDraft(accountName, draftID)
+	}
+	snapshot, err := c.readNativeDraftSnapshot(accountName, draftID)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.Message, nil
 }
 
 func (c *Client) SendDraft(accountName, draftID string) error {
@@ -127,14 +136,14 @@ func (c *Client) SendDraft(accountName, draftID string) error {
 }
 
 func (c *Client) DeleteDraft(accountName, draftID string) error {
+	if !c.nativeEnabled() {
+		return c.deleteLegacyDraft(accountName, draftID)
+	}
 	draft, err := c.GetDraft(accountName, draftID)
 	if err != nil {
 		return err
 	}
-	if err := c.deleteDraftByID(draft.Account, draft.Mailbox, draft.ID); err != nil {
-		return err
-	}
-	return nil
+	return c.deleteNativeDraft(draft.Account, draft.Mailbox, draft.ID)
 }
 
 // ParseMessageTime parses the timestamp shapes Mail.app and the Envelope
@@ -146,31 +155,4 @@ func ParseMessageTime(value string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-func (c *Client) deleteDraftByID(accountName, mailboxName, draftID string) error {
-	if c.nativeEnabled() {
-		return c.deleteNativeDraft(accountName, mailboxName, draftID)
-	}
-	script := fmt.Sprintf(`
-const mail = Application('Mail');
-const requestedMailbox = '%s';
-%s
-%s
-
-try {
-	const acc = mail.accounts.byName('%s');
-	const mbox = %s;
-	const msg = messageById(mbox, '%s');
-	if (msg === null) {
-		'Error: Draft not found';
-	} else {
-		msg.delete();
-		'Success';
-	}
-} catch (e) {
-	'Error: ' + e;
-}
-`, escapeJSString(mailboxName), jxaMailboxLookupHelper(), jxaMessageByIdHelper(), escapeJSString(accountName), jxaMailboxLookupExpression(mailboxName), escapeJSString(draftID))
-	return c.runJXAStatus(script)
 }
