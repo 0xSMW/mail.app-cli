@@ -49,13 +49,7 @@ func (a *application) buildDraftsCommands() {
 		Short: "List drafts across accounts, or one with --account",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			account := a.resolved.Account.Value
-			var messages []mail.Message
-			var err error
-			if account != "" {
-				messages, err = a.mailClient.GetMessagesJSON(account, "Drafts", draftLimit, 0, false, false, true, "")
-			} else {
-				messages, err = a.mailClient.GetUnifiedMessagesJSON("drafts", draftLimit, 0, true)
-			}
+			messages, err := a.mailClient.ListDrafts(account, draftLimit)
 			if err != nil {
 				return fmt.Errorf("list drafts: %w", err)
 			}

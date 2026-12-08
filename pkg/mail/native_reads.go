@@ -3,6 +3,7 @@ package mail
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -260,108 +261,136 @@ func (c *Client) nativeMessages(account, mailbox string, limit, offset int, unre
 		if err != nil {
 			return err
 		}
-		// Read IDs and requested filters before pagination. Moderate mailboxes
-		// reuse these columns for one envelope projection; larger collections
-		// retrieve only the selected exact scoped IDs.
-		all := appleevents.All("mssg", box)
-		ids, err := n.get(appleevents.Property("ID  ", all))
+		messages, err := n.listMailboxMessages(box, account, actualMailbox, nativeMailboxListOptions{
+			limit: limit, offset: offset, unread: unread, flagged: flagged, content: content, since: sinceTime,
+		})
 		if err != nil {
 			return err
-		}
-		if ids.Kind != "list" {
-			return fmt.Errorf("Mail returned %s for message IDs; expected list", ids.Kind)
-		}
-		filterCodes := []string{"isdl"}
-		if unread {
-			filterCodes = append(filterCodes, "isrd")
-		}
-		if flagged {
-			filterCodes = append(filterCodes, "isfl")
-		}
-		if !sinceTime.IsZero() {
-			filterCodes = append(filterCodes, "rdrc")
-		}
-		filters := make(map[string]appleevents.Value, len(filterCodes))
-		for _, code := range filterCodes {
-			column, err := n.get(appleevents.Property(code, all))
-			if err != nil {
-				return err
-			}
-			if column.Kind != "list" || len(column.Items) != len(ids.Items) {
-				return fmt.Errorf("Mail returned inconsistent %s message filter column", code)
-			}
-			filters[code] = column
-		}
-
-		seen := make(map[int64]bool, len(ids.Items))
-		selected := make([]nativeSelectedMessage, 0)
-		skipped := 0
-		for i, id := range ids.Items {
-			if id.Kind != "int" || id.Number <= 0 {
-				return fmt.Errorf("message collection changed during filter read")
-			}
-			if seen[id.Number] {
-				return fmt.Errorf("Mail returned duplicate message ID %d", id.Number)
-			}
-			seen[id.Number] = true
-			for _, code := range filterCodes {
-				expected := "bool"
-				if code == "rdrc" {
-					expected = "date"
-				}
-				if filters[code].Items[i].Kind != expected {
-					return fmt.Errorf("Mail returned %s for %s message filter; expected %s", filters[code].Items[i].Kind, code, expected)
-				}
-			}
-			if filters["isdl"].Items[i].Boolean || (unread && filters["isrd"].Items[i].Boolean) || (flagged && !filters["isfl"].Items[i].Boolean) {
-				continue
-			}
-			if !sinceTime.IsZero() {
-				date, err := time.Parse(time.RFC3339Nano, filters["rdrc"].Items[i].Text)
-				if err != nil {
-					return fmt.Errorf("invalid Mail date received: %w", err)
-				}
-				if date.Before(sinceTime) {
-					continue
-				}
-			}
-			if skipped < offset {
-				skipped++
-				continue
-			}
-			if limit <= 0 || len(selected) < limit {
-				selected = append(selected, nativeSelectedMessage{id: id, index: i + 1})
-			}
-		}
-		messages, err := n.listMessageMetadata(box, account, actualMailbox, ids, filters, selected)
-		if err != nil {
-			return err
-		}
-		for i := range messages {
-			if content {
-				ref, err := n.message(box, messages[i].ID)
-				if err != nil {
-					return err
-				}
-				messages[i].Content, err = n.stringProperty("ctnt", ref)
-				if err != nil {
-					return err
-				}
-				messages[i].ContentSource = "mail"
-				postID, err := n.intProperty("ID  ", ref)
-				if err != nil {
-					return err
-				}
-				if postID != selected[i].id.Number {
-					return fmt.Errorf("message ID changed during content read")
-				}
-			}
 		}
 		result = messages
-
 		return nil
 	})
 	return result, err
+}
+
+type nativeMailboxListOptions struct {
+	limit, offset        int
+	unread, flagged      bool
+	content, newestFirst bool
+	since                time.Time
+}
+
+func (n *nativeMail) listMailboxMessages(box appleevents.Value, account, mailbox string, opts nativeMailboxListOptions) ([]Message, error) {
+	// Read IDs and requested filters before pagination. Moderate mailboxes
+	// reuse these columns for one envelope projection; larger collections
+	// retrieve only the selected exact scoped IDs.
+	all := appleevents.All("mssg", box)
+	ids, err := n.get(appleevents.Property("ID  ", all))
+	if err != nil {
+		return nil, err
+	}
+	if ids.Kind != "list" {
+		return nil, fmt.Errorf("Mail returned %s for message IDs; expected list", ids.Kind)
+	}
+	filterCodes := []string{"isdl"}
+	if opts.unread {
+		filterCodes = append(filterCodes, "isrd")
+	}
+	if opts.flagged {
+		filterCodes = append(filterCodes, "isfl")
+	}
+	if opts.newestFirst || !opts.since.IsZero() {
+		filterCodes = append(filterCodes, "rdrc")
+	}
+	filters := make(map[string]appleevents.Value, len(filterCodes))
+	for _, code := range filterCodes {
+		column, err := n.get(appleevents.Property(code, all))
+		if err != nil {
+			return nil, err
+		}
+		if column.Kind != "list" || len(column.Items) != len(ids.Items) {
+			return nil, fmt.Errorf("Mail returned inconsistent %s message filter column", code)
+		}
+		filters[code] = column
+	}
+
+	seen := make(map[int64]bool, len(ids.Items))
+	selected := make([]nativeSelectedMessage, 0)
+	skipped := 0
+	for i, id := range ids.Items {
+		if id.Kind != "int" || id.Number <= 0 {
+			return nil, fmt.Errorf("message collection changed during filter read")
+		}
+		if seen[id.Number] {
+			return nil, fmt.Errorf("Mail returned duplicate message ID %d", id.Number)
+		}
+		seen[id.Number] = true
+		for _, code := range filterCodes {
+			expected := "bool"
+			if code == "rdrc" {
+				expected = "date"
+			}
+			if filters[code].Items[i].Kind != expected {
+				return nil, fmt.Errorf("Mail returned %s for %s message filter; expected %s", filters[code].Items[i].Kind, code, expected)
+			}
+		}
+		if filters["isdl"].Items[i].Boolean || (opts.unread && filters["isrd"].Items[i].Boolean) || (opts.flagged && !filters["isfl"].Items[i].Boolean) {
+			continue
+		}
+		if !opts.since.IsZero() {
+			date, err := time.Parse(time.RFC3339Nano, filters["rdrc"].Items[i].Text)
+			if err != nil {
+				return nil, fmt.Errorf("invalid Mail date received: %w", err)
+			}
+			if date.Before(opts.since) {
+				continue
+			}
+		}
+		if !opts.newestFirst && skipped < opts.offset {
+			skipped++
+			continue
+		}
+		if opts.newestFirst || opts.limit <= 0 || len(selected) < opts.limit {
+			selected = append(selected, nativeSelectedMessage{id: id, index: i + 1})
+		}
+	}
+	if opts.newestFirst {
+		dates := filters["rdrc"].Items
+		sort.SliceStable(selected, func(i, j int) bool {
+			return dates[selected[i].index-1].Text > dates[selected[j].index-1].Text
+		})
+		if opts.offset > 0 {
+			selected = selected[min(opts.offset, len(selected)):]
+		}
+		if opts.limit > 0 && len(selected) > opts.limit {
+			selected = selected[:opts.limit]
+		}
+	}
+	messages, err := n.listMessageMetadata(box, account, mailbox, ids, filters, selected)
+	if err != nil {
+		return nil, err
+	}
+	for i := range messages {
+		if opts.content {
+			ref, err := n.message(box, messages[i].ID)
+			if err != nil {
+				return nil, err
+			}
+			messages[i].Content, err = n.stringProperty("ctnt", ref)
+			if err != nil {
+				return nil, err
+			}
+			messages[i].ContentSource = BodySourceMail
+			postID, err := n.intProperty("ID  ", ref)
+			if err != nil {
+				return nil, err
+			}
+			if postID != selected[i].id.Number {
+				return nil, fmt.Errorf("message ID changed during content read")
+			}
+		}
+	}
+	return messages, nil
 }
 
 func (n *nativeMail) recipients(ref appleevents.Value, class string) ([]string, error) {
