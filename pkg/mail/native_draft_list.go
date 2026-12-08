@@ -92,7 +92,18 @@ func (c *Client) listNativeDrafts(accountName string, limit int) ([]Message, err
 		}
 		content := *n
 		contentContext, cancel := context.WithTimeout(n.ctx, mailContentFetchBudget())
-		defer cancel()
+		defer func() {
+			// A budget interruption can leave rows unattempted in either phase.
+			if err := contentContext.Err(); err != nil {
+				for i := range messages {
+					message := &messages[i]
+					if message.ContentSource == "" && message.ContentError == "" {
+						message.ContentError = err.Error()
+					}
+				}
+			}
+			cancel()
+		}()
 		content.ctx = contentContext
 		// Validate complete cache entries before any optional Mail render can
 		// exhaust the content budget.

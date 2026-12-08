@@ -472,3 +472,58 @@ func TestNativeDraftListAdoptsCacheBeforeOptionalMailRender(t *testing.T) {
 		t.Fatalf("complete cache was lost when a live render failed: %+v", drafts)
 	}
 }
+
+func TestNativeDraftListReportsSkippedBodiesAfterBudgetExpires(t *testing.T) {
+	for _, validateCache := range []bool{false, true} {
+		name := "Mail render"
+		if validateCache {
+			name = "cache validation"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("MAIL_APP_CLI_CONTENT_TIMEOUT", "1")
+			f := newNativeDraftListFixture()
+			client := f.client(t)
+			if validateCache {
+				draftDiskFixture(t, "imap://workspace/%5BGoogle%20Mail%5D/Brouillons", 19, "Content-Type: text/plain\n\ncached draft")
+			}
+			var rendered []int64
+			sender := client.shared.nativeSender
+			client.shared.nativeSender = func(ctx context.Context, event ae.Event) (ae.Value, ae.Stats, error) {
+				property := event.Params["----"]
+				message := property.Fields["from"]
+				if !validateCache && descriptorProperty(property) == "ctnt" {
+					id := message.Fields["seld"].Number
+					rendered = append(rendered, id)
+					if id == 19 {
+						<-ctx.Done()
+						return ae.Value{}, ae.Stats{}, ctx.Err()
+					}
+					return ae.String(""), ae.Stats{}, nil
+				}
+				if validateCache && descriptorProperty(property) == "ID  " && descriptorClass(message) == "mssg" && message.Fields["form"].Code == "test" {
+					<-ctx.Done()
+					return ae.Value{}, ae.Stats{}, ctx.Err()
+				}
+				return sender(ctx, event)
+			}
+
+			drafts, err := client.ListDrafts("", 3)
+			if err != nil || len(drafts) != 3 || drafts[0].ID != "22" || drafts[1].ID != "19" || drafts[2].ID != "11" {
+				t.Fatalf("listing after content timeout = %+v, %v", drafts, err)
+			}
+			if !validateCache {
+				if drafts[0].Content != "" || drafts[0].ContentSource != BodySourceMail || drafts[0].ContentError != "" || !reflect.DeepEqual(rendered, []int64{22, 19}) {
+					t.Fatalf("empty body or render sequence changed: draft = %+v, rendered = %v", drafts[0], rendered)
+				}
+				drafts = drafts[1:]
+			} else if len(f.contentReads) != 0 {
+				t.Fatalf("Mail rendered after cache validation timed out: %v", f.contentReads)
+			}
+			for _, draft := range drafts {
+				if draft.Content != "" || draft.ContentSource != "" || draft.ContentError != context.DeadlineExceeded.Error() {
+					t.Errorf("draft %s missing timeout status: %+v", draft.ID, draft)
+				}
+			}
+		})
+	}
+}
