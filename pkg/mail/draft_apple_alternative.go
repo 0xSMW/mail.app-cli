@@ -329,7 +329,10 @@ func appleRelatedDraftParts(source io.Reader, params map[string]string) (string,
 		}
 		disposition, dispositionParams, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
 		name := dispositionParams["filename"]
-		if err != nil || disposition != "attachment" || len(dispositionParams) != 1 || name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsRune(name, 0) {
+		// Mail marks PDF previews inline even when the file is a trailing
+		// Apple attachment object. The caller requires an exact CID match.
+		inlinePDF := disposition == "inline" && kind == "application/pdf" && strings.EqualFold(filepath.Ext(name), ".pdf")
+		if err != nil || (disposition != "attachment" && !inlinePDF) || len(dispositionParams) != 1 || name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsRune(name, 0) {
 			return reject()
 		}
 		if encodedName, present := fileParams["name"]; present {

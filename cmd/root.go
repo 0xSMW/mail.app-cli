@@ -17,7 +17,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const version = "3.4.1"
+const version = "3.4.2"
 
 const (
 	groupMail   = "mail"
