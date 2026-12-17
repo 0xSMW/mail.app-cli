@@ -146,3 +146,27 @@ func TestDraftAppleRelatedRejectsDuplicateOrMissingAttachmentParts(t *testing.T)
 		})
 	}
 }
+
+func TestDraftAppleRelatedInlinePDF(t *testing.T) {
+	snapshot := appleRelatedFixture(t)
+	start := strings.Index(snapshot.Source, "Content-Type: application/macbinary")
+	end := strings.Index(snapshot.Source, "--related--")
+	snapshot.Source = snapshot.Source[:start] + "Content-Type: application/pdf; x-unix-mode=0666; name=\"Sample File.pdf\"\r\nContent-Disposition: inline;\r\n\tfilename=\"Sample File.pdf\"\r\nContent-ID: <" + appleRelatedCID + ">\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n" + snapshot.Source[end:]
+	body, files, err := reconstructibleDraft(snapshot)
+	if err != nil || body != snapshot.Message.Content[1:] || len(files) != 1 || files[0].name != "Sample File.pdf" || string(files[0].data) != "%PDF-1.4\n" {
+		t.Fatalf("body=%q files=%+v err=%v", body, files, err)
+	}
+	for _, change := range [][2]string{
+		{"application/pdf", "image/png"},
+		{`; name="Sample File.pdf"`, `; name="Other.pdf"`},
+		{".pdf", ".txt"},
+		{"cid:" + appleRelatedCID, "cid:11234567-89AB-CDEF-0123-456789ABCDEF"},
+		{appleRelatedObject(appleRelatedCID), ""},
+	} {
+		bad := *snapshot
+		bad.Source = strings.ReplaceAll(snapshot.Source, change[0], change[1])
+		if _, _, err := reconstructibleDraft(&bad); err == nil {
+			t.Errorf("accepted change to %q", change[0])
+		}
+	}
+}
